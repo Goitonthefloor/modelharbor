@@ -104,9 +104,8 @@ const BACKENDS = {
     experimental: true,
   },
   'linux-cuda-12.8': {
-    label: 'NVIDIA CUDA 12.8 (PrismML)',
+    label: 'NVIDIA CUDA 12.8',
     platform: 'linux', arch: 'x64',
-    prism: true,
     assets: [
       { match: /^llama-.*-bin-ubuntu-cuda-12\.8-x64\.tar\.gz$/i, required: true },
       { match: /^cudart-llama.*-bin-ubuntu-cuda-12\.8-x64\.tar\.gz$/i, required: false },
@@ -176,71 +175,72 @@ const BACKENDS = {
     experimental: true, npu: true,
     note: 'ONNXRuntime GenAI für ONNX-/NPU-Modelle (AMD Ryzen AI, Intel OpenVINO, DirectML, CPU). Braucht Python 3.10–3.12 im System.',
   },
-  // PrismML llama.cpp Fork mit Bonsai/Q2_0/PTQ1_0 Support
-  'linux-cuda-12.4': {
+  // PrismML llama.cpp Fork mit Bonsai/Q2_0/PTQ1_0 Support.
+  // Eigene IDs ('-prism-'), damit die regulären llama.cpp-Backends (z. B.
+  // linux-vulkan, win-vulkan) unverändert bleiben. Die Assets laden aus dem
+  // PrismML-Release (ggml-org/llama.cpp Fork) — sie werden nur angeboten,
+  // wenn das PrismML-Release die Datei wirklich enthält.
+  'linux-prism-cuda-12.4': {
     label: 'NVIDIA CUDA 12.4 (PrismML)',
     platform: 'linux', arch: 'x64',
     prism: true,
     assets: [
       { match: /^llama-prism-b.*-bin-linux-cuda-12\.4-x64\.tar\.gz$/i, required: true },
-      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-12\.4-x64\.tar\.gz$/i, required: false },
     ],
-    note: 'PrismML CUDA für Bonsai Modelle. Schnellster Weg für NVIDIA Linux.',
+    note: 'PrismML CUDA 12.4 für Bonsai-Modelle. Schnellster Weg für NVIDIA Linux.',
   },
-  'linux-cuda-12.8': {
+  'linux-prism-cuda-12.8': {
     label: 'NVIDIA CUDA 12.8 (PrismML)',
     platform: 'linux', arch: 'x64',
     prism: true,
     assets: [
       { match: /^llama-prism-b.*-bin-linux-cuda-12\.8-x64\.tar\.gz$/i, required: true },
-      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-12\.8-x64\.tar\.gz$/i, required: false },
     ],
-    note: 'PrismML CUDA 12.8 für Bonsai.',
+    note: 'PrismML CUDA 12.8 für Bonsai-Modelle.',
   },
-  'linux-cuda-13.3': {
+  'linux-prism-cuda-13.3': {
     label: 'NVIDIA CUDA 13.3 (PrismML)',
     platform: 'linux', arch: 'x64',
     prism: true,
     assets: [
       { match: /^llama-prism-b.*-bin-linux-cuda-13\.3-x64\.tar\.gz$/i, required: true },
-      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-13\.3-x64\.tar\.gz$/i, required: false },
     ],
-    note: 'PrismML CUDA 13.3 für Bonsai.',
+    note: 'PrismML CUDA 13.3 für Bonsai-Modelle (neueste CUDA).',
   },
-  'linux-vulkan': {
-    label: 'Vulkan (NVIDIA/AMD/Intel) (PrismML)',
+  'linux-prism-vulkan': {
+    label: 'Vulkan (PrismML)',
     platform: 'linux', arch: 'x64',
     prism: true,
-    assets: [{ match: /^llama-prism-b.*-bin-linux-vulkan-x64\.tar\.gz$/i, required: true }],
-    note: 'PrismML Vulkan - universell, treiberunabhängig.',
+    assets: [{ match: /^llama-prism-b.*-bin-ubuntu-vulkan-x64\.tar\.gz$/i, required: true }],
+    note: 'PrismML Vulkan — universell, treiberunabhängig.',
   },
-  'linux-cpu': {
+  'linux-prism-cpu': {
     label: 'CPU (x64) (PrismML)',
     platform: 'linux', arch: 'x64',
     prism: true,
-    assets: [{ match: /^llama-prism-b.*-bin-linux-x64\.tar\.gz$/i, required: true }],
-    note: 'PrismML CPU - läuft immer.',
+    assets: [{ match: /^llama-prism-b.*-bin-ubuntu-x64\.tar\.gz$/i, required: true }],
+    note: 'PrismML CPU — läuft immer.',
   },
-  'win-vulkan': {
-    label: 'Vulkan (NVIDIA/AMD/Intel) (PrismML)',
+  'win-prism-vulkan': {
+    label: 'Vulkan (PrismML)',
     platform: 'win32', arch: 'x64',
     prism: true,
     assets: [{ match: /^llama-prism-b.*-bin-win-vulkan-x64\.zip$/i, required: true }],
     note: 'PrismML Vulkan für Windows.',
   },
-  'win-cpu': {
+  'win-prism-cpu': {
     label: 'CPU (x64) (PrismML)',
     platform: 'win32', arch: 'x64',
     prism: true,
     assets: [{ match: /^llama-prism-b.*-bin-win-cpu-x64\.zip$/i, required: true }],
     note: 'PrismML CPU für Windows.',
   },
-  'macos-arm64': {
-    label: 'macOS Apple Silicon (Metal) (PrismML)',
+  'macos-prism-arm64': {
+    label: 'macOS Apple Silicon Metal (PrismML)',
     platform: 'darwin', arch: 'arm64',
     prism: true,
     assets: [{ match: /^llama-prism-b.*-bin-macos-arm64\.tar\.gz$/i, required: true }],
-    note: 'PrismML Metal für M1/M2/M3.',
+    note: 'PrismML Metal für M1/M2/M3/M4.',
   },
 };
 
@@ -390,43 +390,47 @@ function resolveAssets(release, backendId) {
   return resolved;
 }
 
-function availableBackends(hw, release) {
+async function availableBackends(hw, release, prismRelease = null) {
   const platform = process.platform;
   const arch = process.arch;
   const rec = hw && hw.recommendation ? hw.recommendation : { primary: null, candidates: [] };
   const prio = new Map(rec.candidates.map((c, i) => [c.id, { rank: i, reason: c.reason, experimental: c.experimental }]));
-  return Object.entries(BACKENDS)
-    .filter(([, d]) => d.onnx || (d.platform === platform && d.arch === arch))
-    .map(([id, d]) => {
-      let assets = [];
-      let size = 0;
-      let missing = null;
-      if (!d.onnx) {
-        try {
-          assets = resolveAssets(release, id);
-          size = assets.reduce((s, a) => s + (a.size || 0), 0);
-        } catch (e) {
-          missing = e.message;
-        }
+  const out = [];
+  for (const [id, d] of Object.entries(BACKENDS)) {
+    if (!d.onnx && !(d.platform === platform && d.arch === arch)) continue;
+    let assets = [];
+    let size = 0;
+    let missing = null;
+    if (!d.onnx) {
+      try {
+        // PrismML-Backends laden ihre Assets aus dem PrismML-Release (ggml-org/llama.cpp Fork)
+        // und nicht aus dem regulären llama.cpp-Release — sonst matchen die
+        // llama-prism-b*-Patterns nichts und das Backend erscheint als 'missing'.
+        const rel = d.prism ? (prismRelease || await latestPrismRelease()) : release;
+        assets = resolveAssets(rel, id);
+        size = assets.reduce((s, a) => s + (a.size || 0), 0);
+      } catch (e) {
+        missing = e.message;
       }
-      const p = prio.get(id);
-      return {
-        id,
-        label: d.label,
-        note: i18n.t(`backendNote.${id}`, null, d.note),
-        experimental: !!d.experimental,
-        npu: !!d.npu,
-        sizeBytes: size,
-        sizeLabel: size ? `${(size / 1048576).toFixed(0)} MB` : null,
-        assets: assets.map((a) => ({ name: a.name, size: a.size, required: a.required })),
-        recommended: rec.primary === id,
-        rank: p ? p.rank : 99,
-        reason: p ? p.reason : null,
-        missing,
-      };
-    })
-    .filter((b) => !b.missing)
-    .sort((a, b) => a.rank - b.rank);
+    }
+    const p = prio.get(id);
+    out.push({
+      id,
+      label: d.label,
+      note: i18n.t(`backendNote.${id}`, null, d.note),
+      experimental: !!d.experimental,
+      npu: !!d.npu,
+      prism: !!d.prism,
+      sizeBytes: size,
+      sizeLabel: size ? `${(size / 1048576).toFixed(0)} MB` : null,
+      assets: assets.map((a) => ({ name: a.name, size: a.size, required: a.required })),
+      recommended: rec.primary === id,
+      rank: p ? p.rank : 99,
+      reason: p ? p.reason : null,
+      missing,
+    });
+  }
+  return out.filter((b) => !b.missing).sort((a, b) => a.rank - b.rank);
 }
 
 /* --------------------------- Installation --------------------------- */

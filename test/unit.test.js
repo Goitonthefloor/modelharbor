@@ -209,7 +209,7 @@ test('cudart-Asset wird mit und ohne Build-Nummer im Namen erkannt', () => {
   const cases = [
     ['win-cuda-12.4', ['cudart-llama-bin-win-cuda-12.4-x64.zip', 'cudart-llama-b12374-bin-win-cuda-12.4-x64.zip']],
     ['win-cuda-13.5', ['cudart-llama-bin-win-cuda-13.5-x64.zip', 'cudart-llama-b12374-bin-win-cuda-13.5-x64.zip']],
-    ['linux-cuda-12.8', ['cudart-llama-prism-b-bin-linux-cuda-12.8-x64.tar.gz', 'cudart-llama-prism-b12232-f702476-bin-linux-cuda-12.8-x64.tar.gz']],
+    ['linux-cuda-12.8', ['cudart-llama-bin-ubuntu-cuda-12.8-x64.tar.gz', 'cudart-llama-b12374-bin-ubuntu-cuda-12.8-x64.tar.gz']],
   ];
   for (const [id, names] of cases) {
     const rule = BACKENDS[id].assets.find((a) => /cudart/.test(String(a.match)));

@@ -302,13 +302,17 @@ function registerIpc() {
 
   handle('backends:list', async () => {
     let release = null;
+    let prismRelease = null;
     let error = null;
     try { release = await backends.latestRelease(); } catch (e) { error = e.message; }
+    try { prismRelease = await backends.latestPrismRelease(); } catch (e) { if (!error) error = e.message; }
     const installed = await backends.listInstalled(settings.backendsDir);
     const hw = await scanHardwareCached();
-    const available = release ? backends.availableBackends(hw, release) : [];
+    const available = (release || prismRelease)
+      ? await backends.availableBackends(hw, release, prismRelease) : [];
     return {
       release: release ? { tag: release.tag, publishedAt: release.publishedAt, url: release.htmlUrl } : null,
+      prismRelease: prismRelease ? { tag: prismRelease.tag, publishedAt: prismRelease.publishedAt, url: prismRelease.htmlUrl } : null,
       error, available, installed,
       recommended: hw.recommendation ? hw.recommendation.primary : null,
     };

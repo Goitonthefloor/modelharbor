@@ -830,6 +830,15 @@
     'backendNote.linux-cpu-arm64': { en: "For ARM64 Linux (Raspberry Pi, Jetson, servers)." },
     'backendNote.linux-vulkan-arm64': { en: "Vulkan on ARM64." },
     'backendNote.macos-arm64': { en: "Metal backend for M1/M2/M3/M4 — GPU and unified memory are used." },
+    // PrismML llama.cpp Fork (Bonsai/Q2_0/PTQ1_0) — eigene Backend-IDs
+    'backendNote.linux-prism-cuda-12.4': { en: "PrismML CUDA 12.4 for Bonsai models. Fastest NVIDIA route on Linux." },
+    'backendNote.linux-prism-cuda-12.8': { en: "PrismML CUDA 12.8 for Bonsai models." },
+    'backendNote.linux-prism-cuda-13.3': { en: "PrismML CUDA 13.3 for Bonsai models (newest CUDA)." },
+    'backendNote.linux-prism-vulkan': { en: "PrismML Vulkan — universal, driver independent." },
+    'backendNote.linux-prism-cpu': { en: "PrismML CPU — always works." },
+    'backendNote.win-prism-vulkan': { en: "PrismML Vulkan for Windows — universal GPU support." },
+    'backendNote.win-prism-cpu': { en: "PrismML CPU for Windows." },
+    'backendNote.macos-prism-arm64': { en: "PrismML Metal for M1/M2/M3/M4." },
     'backendNote.macos-x64': { en: "For Intel Macs. Metal support is limited there." },
   };
 
