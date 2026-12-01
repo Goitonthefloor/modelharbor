@@ -301,7 +301,10 @@ function createCore(options = {}) {
       const installed = await backends.listInstalled(settings.backendsDir);
       const modelPath = withinAnyRoot(modelRoots(), opts.modelPath);
       const isOnnx = !!(opts.isOnnx || isOnnxModelDir(modelPath));
+      const modelKey = ms.modelKey(opts.modelId || modelPath);
+      const modelBackend = (modelSettings()[modelKey] || {}).backend;
       const pref = opts.backendId
+        || (modelBackend && modelBackend !== 'auto' ? modelBackend : null)
         || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
       const hw = await scanHardwareCached();
       const primary = pref || (hw.recommendation ? hw.recommendation.primary : null);

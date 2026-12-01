@@ -1217,6 +1217,7 @@ function collectMsPatch() {
     if (raw === '' || raw === null || raw === undefined) continue;
     if (key === 'flashAttn') { patch.flashAttn = raw === 'on'; continue; }
     if (key === 'cacheTypeK' || key === 'cacheTypeV') { patch[key] = raw; continue; }
+    if (key === 'backend') { if (raw !== '') patch.backend = raw; continue; }
     const n = Number(raw);
     if (Number.isFinite(n)) patch[key] = n;
   }
@@ -1247,6 +1248,12 @@ function renderModelSettings(info) {
   const kv = window.KVCACHE;
   const stored = (info && info.stored) || {};
   const types = (msSchema && msSchema.cacheTypes) || kv.CACHE_TYPES;
+  const installedBackends = (state.backends && state.backends.installed) || [];
+  // Nur llama.cpp-Backends wählbar (ONNX-Modelle laufen immer über ONNX).
+  const llama = installedBackends.filter((b) => window.MODELBACKEND.isLlamaBackend(b));
+  const backendOptions = (selected) => llama
+    .map((b) => `<option value="${esc(b.id)}"${b.id === selected ? ' selected' : ''}>${esc(window.MODELBACKEND.shortName(b.id, b.label))} — ${esc(b.label || b.id)}</option>`)
+    .join('');
   $('#ms-model').textContent = `${msModel.repo || ''} · ${msModel.file || basename(msModel.path || '')}`;
   const isLoaded = state.server.running && state.server.model === msModel.path;
   $('#ms-hint').textContent = t(isLoaded ? 'ms.hintLoaded' : 'ms.hint');
@@ -1274,6 +1281,13 @@ function renderModelSettings(info) {
     </div>`;
 
   $('#ms-fields').innerHTML = `
+    ${msModel.isOnnx ? '' : `<div class="ms-row">
+      <label for="ms-backend">${esc(t('ms.backend'))}<span>${esc(t('ms.backendHint'))}</span></label>
+      <select id="ms-backend" data-ms="backend">
+        <option value=""${!stored.backend ? ' selected' : ''}>${esc(t('ms.backendAuto'))}</option>
+        ${backendOptions(stored.backend)}
+      </select>
+    </div>`}
     <div class="ms-section">${esc(t('ms.cacheSection'))}</div>
     <p class="ms-section-hint">${esc(t('ms.cacheHint'))}</p>
     <div class="ms-row">

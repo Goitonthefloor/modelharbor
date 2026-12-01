@@ -178,6 +178,24 @@ test('llamaArgs: PrismML-Backend nutzt --load-mode statt --mlock/--no-mmap', () 
   assert.ok(!reg.includes('--load-mode'), 'reguläres llama.cpp kennt kein --load-mode');
 });
 
+test('normalize/resolve: Backend-Override je Modell wird gespeichert und aufgeloest', () => {
+  const clean = ms.normalize({ ctx: 16384, backend: 'win-prism-vulkan' });
+  assert.equal(clean.backend, 'win-prism-vulkan');
+  assert.equal(clean.ctx, 16384);
+
+  // 'auto' wird uebernommen (nur '', null, undefined = kein Override)
+  const auto = ms.normalize({ backend: 'auto' });
+  assert.equal(auto.backend, 'auto');
+
+  // resolve: model-Backend gewinnt ueber global
+  const r = ms.resolve({ global: {}, model: { backend: 'win-prism-vulkan' } });
+  assert.equal(r.backend, 'win-prism-vulkan');
+
+  // resolve ohne Override -> null
+  const none = ms.resolve({ global: {} });
+  assert.equal(none.backend, null);
+});
+
 test('buildArgs: modellspezifische Werte landen in der Kommandozeile', () => {
   const resolved = ms.resolve({
     global: { ctx: 8192, gpuLayers: 999 },

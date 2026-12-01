@@ -483,9 +483,13 @@ function registerIpc() {
     // es nie bekommen (llama.cpp kann keinen ONNX-Ordner laden). Die Wahl passiert in
     // backends.pickForModel, damit die Badges in der Oberfläche dasselbe sagen.
     const isOnnx = !!(opts.isOnnx || isOnnxModelDir(modelPath));
-    // Reihenfolge: explizite Wahl im Aufruf → gespeicherte Backend-Präferenz des
-    // Nutzers (Server-Tab) → Empfehlung der Hardware-Erkennung.
+    // Reihenfolge: explizite Wahl im Aufruf → Modell-spezifischer Backend-Override →
+    // gespeicherte Backend-Präferenz des Nutzers (Server-Tab) → Empfehlung der
+    // Hardware-Erkennung.
+    const modelKey = ms.modelKey(opts.modelId || modelPath);
+    const modelBackend = (modelSettingsStore[modelKey] || {}).backend;
     const pref = opts.backendId
+      || (modelBackend && modelBackend !== 'auto' ? modelBackend : null)
       || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
     const primary = pref || (hwCache && hwCache.recommendation ? hwCache.recommendation.primary : null);
     const backend = backends.pickForModel(installed, { primary, isOnnx, modelPath });

@@ -30,7 +30,11 @@ const NUM_KEYS = Object.keys(LIMITS);
 /** Diese Werte dürfen Nachkommastellen haben (RoPE-Skalierung ist oft 0.5/0.25). */
 const FLOAT_KEYS = ['ropeFreqBase', 'ropeFreqScale'];
 const CACHE_KEYS = ['cacheTypeK', 'cacheTypeV'];
-const ALL_KEYS = [...NUM_KEYS, ...BOOL_KEYS, ...CACHE_KEYS];
+// Fester Backend-Override je Modell: 'auto' (= aus Einstellung/Empfehlung) oder eine
+// Backend-ID (z.B. 'win-prism-vulkan'). Nur als String gespeichert, nicht validiert —
+// die Gültigkeit prüft der Aufrufer gegen die installierten Backends.
+const BACKEND_KEYS = ['backend'];
+const ALL_KEYS = [...NUM_KEYS, ...BOOL_KEYS, ...CACHE_KEYS, ...BACKEND_KEYS];
 
 /**
  * Stabiler Schlüssel je Modell: die Modell-ID ohne Zusatzordner-Präfix.
@@ -88,6 +92,10 @@ function normalize(patch) {
     if (v === undefined || v === null || v === '') continue;
     if (CACHE_TYPES.includes(String(v))) out[key] = String(v);
   }
+  // Backend-Override: String ('auto' oder Backend-ID). Leer/null = kein Override.
+  if (patch.backend !== undefined && patch.backend !== null && String(patch.backend).trim() !== '') {
+    out.backend = String(patch.backend).trim();
+  }
   if (out.batchSize !== undefined && out.ubatchSize !== undefined && out.ubatchSize > out.batchSize) {
     out.ubatchSize = out.batchSize;
   }
@@ -137,6 +145,9 @@ function resolve({ global = {}, model = {}, call = {} } = {}) {
     noMmap: pick('noMmap', false),
     ropeFreqBase: pick('ropeFreqBase', null),
     ropeFreqScale: pick('ropeFreqScale', null),
+    // Backend-Override je Modell (null = keins; sonst 'auto' oder Backend-ID).
+    // Explicit call > model > global — wirkt nur auf die Backend-Auswahl.
+    backend: pick('backend', null),
     notes,
     customized: Object.keys(m).length > 0,
   };
