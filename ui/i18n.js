@@ -297,6 +297,8 @@
       en: 'No models yet — download one or add a folder first.',
     },
     'server.preset': { de: 'Preset', en: 'Preset' },
+    'server.ctx': { de: 'Kontextgröße (Token)', en: 'Context size (tokens)' },
+    'server.ctxHint': { de: 'Für dieses Modell beim Start (0 = automatisch aus dem Modell)', en: 'For this model on start (0 = automatic from model)' },
     'server.start': { de: 'Server starten', en: 'Start server' },
     'server.stop': { de: 'Server stoppen', en: 'Stop server' },
     'server.access': { de: 'Zugang', en: 'Access' },

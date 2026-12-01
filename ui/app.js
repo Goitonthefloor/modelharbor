@@ -18,6 +18,7 @@ const state = {
   serverInfo: null,
   serverModelId: '',
   serverPreset: '',
+  serverCtx: 0,
   serverLogs: [],
   srvCopy: {},
   searchResults: [],
@@ -934,7 +935,7 @@ async function loadModel(model, { presetOverride, stay } = {}) {
       modelPath: model.path,
       modelId: model.id,
       preset,
-      ctx: state.settings.ctx,
+      ctx: state.serverCtx || state.settings.ctx,
       gpuLayers: model.fit ? model.fit.gpuLayers : state.settings.gpuLayers,
     });
     state.server = {
@@ -1523,6 +1524,9 @@ function renderServer() {
           <option value="">${esc(t('server.modelPlaceholder'))}</option>${modelOptions}
         </select>
         <select id="srv-preset" class="srv-select srv-preset" aria-label="${esc(t('server.preset'))}">${presetOptions}</select>
+        <input type="number" id="srv-ctx" class="num-input srv-ctx" min="0" max="1048576" step="1024"
+          value="${esc(state.serverCtx || state.settings?.ctx || 0)}"
+          placeholder="0" aria-label="${esc(t('server.ctx'))}" title="${esc(t('server.ctxHint'))}">
         <button class="btn btn-primary" id="srv-start" data-act="srv-start">${esc(t('server.start'))}</button>
         <button class="btn btn-danger-ghost" id="srv-stop" data-act="srv-stop">${esc(t('server.stop'))}</button>
       </div>` : `<p class="srv-note">${esc(t('server.noModels'))}</p>`}
@@ -1597,6 +1601,12 @@ function renderServer() {
   if (modelSel) modelSel.addEventListener('change', () => { state.serverModelId = modelSel.value; renderServer(); });
   const presetSel = $('#srv-preset');
   if (presetSel) presetSel.addEventListener('change', () => { state.serverPreset = presetSel.value; });
+  const ctxSel = $('#srv-ctx');
+  if (ctxSel) ctxSel.addEventListener('change', () => {
+    const v = Math.max(0, Number(ctxSel.value) || 0);
+    state.serverCtx = v;
+    if (state.server.running) toast(t('server.restartToApply'), 'info', 6000);
+  });
   const backendSel = $('#srv-backend');
   if (backendSel && !backendSel.disabled) {
     backendSel.addEventListener('change', async () => {
