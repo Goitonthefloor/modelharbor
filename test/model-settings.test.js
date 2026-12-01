@@ -161,6 +161,23 @@ test('llamaArgs: Batch, mlock, no-mmap und RoPE nur wenn gesetzt', () => {
   assert.equal(args[args.indexOf('--rope-freq-scale') + 1], '0.5');
 });
 
+test('llamaArgs: PrismML-Backend nutzt --load-mode statt --mlock/--no-mmap', () => {
+  const r = ms.resolve({ model: { mlock: true, noMmap: false } });
+  const prism = ms.llamaArgs(r, { prism: true });
+  assert.ok(!prism.includes('--mlock'), 'kein --mlock beim PrismML-Fork');
+  assert.ok(prism.includes('--load-mode'), '--load-mode wird gesetzt');
+  assert.equal(prism[prism.indexOf('--load-mode') + 1], 'mlock');
+
+  const nm = ms.resolve({ model: { mlock: false, noMmap: true } });
+  const prismNo = ms.llamaArgs(nm, { prism: true });
+  assert.equal(prismNo[prismNo.indexOf('--load-mode') + 1], 'none');
+
+  // Reguläres llama.cpp behält --mlock/--no-mmap
+  const reg = ms.llamaArgs(ms.resolve({ model: { mlock: true, noMmap: true } }));
+  assert.ok(reg.includes('--mlock') && reg.includes('--no-mmap'));
+  assert.ok(!reg.includes('--load-mode'), 'reguläres llama.cpp kennt kein --load-mode');
+});
+
 test('buildArgs: modellspezifische Werte landen in der Kommandozeile', () => {
   const resolved = ms.resolve({
     global: { ctx: 8192, gpuLayers: 999 },

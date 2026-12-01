@@ -136,8 +136,11 @@ function buildArgs({ serverPath, modelPath, presetId, overrides = {}, ctx, gpuLa
   const cpuCount = (require('os').cpus() || []).length || 4;
   const t = r.threads || Math.max(2, cpuCount - 1);
   args.push('--threads', String(t));
-  // Flash-Attention + getrennte K/V-Cache-Quantisierung, Batch, mlock/mmap, RoPE
-  args.push(...ms.llamaArgs(r));
+  // Flash-Attention + getrennte K/V-Cache-Quantisierung, Batch, mlock/mmap, RoPE.
+  // PrismML-Backends (Ordnerpfad enthält '-prism-') brauchen --load-mode statt
+  // --mlock/--no-mmap (der PrismML-llama.cpp-Fork hat diese Flags entfernt).
+  const prism = /-prism-|prism/i.test(serverPath || '');
+  args.push(...ms.llamaArgs(r, { prism }));
   // mmproj automatisch, wenn neben dem Modell vorhanden — nur damit kann das
   // Modell Bilder sehen.
   let vision = false;

@@ -143,7 +143,7 @@ function resolve({ global = {}, model = {}, call = {} } = {}) {
 }
 
 /** llama.cpp-Flags für die effektiven Werte (nur gesetzte Optionen). */
-function llamaArgs(r) {
+function llamaArgs(r, opts = {}) {
   const args = [];
   if (r.flashAttn === true) args.push('--flash-attn', 'on');
   else if (r.flashAttn === false) args.push('--flash-attn', 'off');
@@ -152,8 +152,16 @@ function llamaArgs(r) {
   args.push('--cache-type-v', r.cacheTypeV || DEFAULT_CACHE);
   if (r.batchSize !== null && r.batchSize !== undefined) args.push('--batch-size', String(r.batchSize));
   if (r.ubatchSize !== null && r.ubatchSize !== undefined) args.push('--ubatch-size', String(r.ubatchSize));
-  if (r.mlock) args.push('--mlock');
-  if (r.noMmap) args.push('--no-mmap');
+  // PrismML-Fork: --mlock/--no-mmap sind entfernt, ersetzt durch --load-mode.
+  // Reguläres llama.cpp versteht --load-mode nicht, also je nach Backend.
+  if (opts.prism) {
+    // --load-mode: auto | none | mmap | mlock | mmap+mlock | dio
+    if (r.noMmap) args.push('--load-mode', 'none');
+    else if (r.mlock) args.push('--load-mode', 'mlock');
+  } else {
+    if (r.mlock) args.push('--mlock');
+    if (r.noMmap) args.push('--no-mmap');
+  }
   if (r.ropeFreqBase !== null && r.ropeFreqBase !== undefined) args.push('--rope-freq-base', String(r.ropeFreqBase));
   if (r.ropeFreqScale !== null && r.ropeFreqScale !== undefined) args.push('--rope-freq-scale', String(r.ropeFreqScale));
   return args;
