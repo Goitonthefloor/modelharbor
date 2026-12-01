@@ -10,11 +10,12 @@
 (function (root) {
   'use strict';
 
-  /** Lastfälle: Zeichenzahl des Fülltexts + Antwortbudget. */
+  /** Lastfälle: Zeichenzahl des Fülltexts + Antwortbudget. Reasoning-Modelle
+   * brauchen mehr Budget, sonst verbraucht der Gedankengang alles. */
   const CASES = [
-    { id: 'short', chars: 400, maxTokens: 64 },
-    { id: 'medium', chars: 6000, maxTokens: 128 },
-    { id: 'long', chars: 24000, maxTokens: 128 },
+    { id: 'short', chars: 400, maxTokens: 96 },
+    { id: 'medium', chars: 6000, maxTokens: 160 },
+    { id: 'long', chars: 24000, maxTokens: 160 },
   ];
 
   // Deterministischer Fülltext (kein Zufall): gleiche Eingabe für jeden Lauf,
@@ -92,7 +93,13 @@
         if (p.timings) timings = p.timings;
         const choice = p.choices && p.choices[0];
         const delta = choice && (choice.delta || choice.message);
-        const piece = delta && typeof delta.content === 'string' ? delta.content : '';
+        // Reasoning-Modelle (z.B. Bonsai/DeepSeek) schreiben den Gedankengang in
+        // delta.reasoning_content und erst danach die Antwort in delta.content.
+        // Beides zählt als generierte Token (echte GPU-Arbeit) — sonst ist bei
+        // kleinen max_tokens oft gar kein content dabei und der Lauf bricht ab.
+        const contentPiece = delta && typeof delta.content === 'string' ? delta.content : '';
+        const reasonPiece = delta && typeof delta.reasoning_content === 'string' ? delta.reasoning_content : '';
+        const piece = contentPiece || reasonPiece;
         if (!piece) continue;
         const at = now();
         if (!firstAt) firstAt = at;
