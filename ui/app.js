@@ -306,7 +306,7 @@ function backendDesc(m) {
   const pref = (state.settings && state.settings.backendPreference) || 'auto';
   const primary = (pref !== 'auto' ? pref : null)
     || (state.hw && state.hw.recommendation ? state.hw.recommendation.primary : null);
-  return window.MODELBACKEND.describe(installed, { primary, isOnnx: !!(m && m.isOnnx) });
+  return window.MODELBACKEND.describe(installed, { primary, isOnnx: !!(m && m.isOnnx), modelPath: m && m.path });
 }
 
 /** Anzeigetext "Engine · Backend", z. B. `llama.cpp · Vulkan` oder `ONNX Runtime`. */

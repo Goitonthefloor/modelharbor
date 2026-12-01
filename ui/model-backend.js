@@ -49,10 +49,21 @@
   }
 
   /**
+   * Erkennt, ob ein Modell das PrismML-llama.cpp (ggml-org/llama.cpp Fork) braucht:
+   * Bonsai-Modelle mit Q2_0/PQ2_0/PTQ1_0-Quantisierung. Das reguläre llama.cpp kann
+   * diese Formate nicht laden — der Serverprozess beendet sich sonst sofort.
+   */
+  function isPrismModel(modelPath) {
+    return /prism|bonsai|ptq1_0|pq2_0|\bq2_0\b/i.test(String(modelPath || ''));
+  }
+
+  /**
    * Backend, das für dieses Modell tatsächlich startet.
    * `installed` = Manifeste aus backends.listInstalled(), `primary` = Empfehlung der
    * Hardware-Erkennung. ONNX-Modelle bekommen ausschließlich das ONNX-Backend,
    * GGUF-Modelle nie (llama.cpp kann keine ONNX-Ordner laden).
+   * PrismML-Modelle (Bonsai/Q2_0/PTQ1_0) bevorzugen ein installiertes '-prism-'-Backend,
+   * weil nur der PrismML-Fork diese Formate versteht.
    * Rückgabe: Manifest oder null (= nötiges Backend fehlt).
    */
   function pick(installed, opts) {
@@ -60,6 +71,12 @@
     const list = (installed || []).filter(Boolean);
     if (o.isOnnx) return list.find((b) => b.id === ONNX_ID) || null;
     const llama = list.filter(isLlamaBackend);
+    if (isPrismModel(o.modelPath)) {
+      // PrismML-Modell: zwingend ein '-prism-'-Backend (der reguläre llama.cpp
+      // crasht sonst beim Laden der Bonsai-Quantisierung).
+      const prism = llama.find((b) => /-prism-/.test(b.id)) || null;
+      return prism;
+    }
     return llama.find((b) => b.id === o.primary) || llama[0] || null;
   }
 

@@ -488,7 +488,7 @@ function registerIpc() {
     const pref = opts.backendId
       || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
     const primary = pref || (hwCache && hwCache.recommendation ? hwCache.recommendation.primary : null);
-    const backend = backends.pickForModel(installed, { primary, isOnnx });
+    const backend = backends.pickForModel(installed, { primary, isOnnx, modelPath });
     if (!backend) throw new Error(i18n.t(isOnnx ? 'error.onnxBackendMissing' : 'error.noBackend'));
     // ctx/gpuLayers aus dem Renderer sind die globalen Werte (bzw. die
     // Fit-Empfehlung) — sie bilden die BASIS. Modellspezifische Einstellungen

@@ -305,7 +305,7 @@ function createCore(options = {}) {
         || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
       const hw = await scanHardwareCached();
       const primary = pref || (hw.recommendation ? hw.recommendation.primary : null);
-      const backend = backends.pickForModel(installed, { primary, isOnnx });
+      const backend = backends.pickForModel(installed, { primary, isOnnx, modelPath });
       if (!backend) {
         throw new Error(isOnnx
           ? 'Für ONNX-Modelle fehlt das ONNX-Runtime-Backend.'
