@@ -670,6 +670,15 @@
       de: 'Kein llama.cpp-Build mit Binärdateien gefunden',
       en: 'No llama.cpp build with binaries found',
     },
+    // PrismML Fehler (ggml-org/llama.cpp Fork mit Bonsai)
+    'error.noPrismReleaseList': {
+      de: 'GitHub-API lieferte keine PrismML-Release-Liste',
+      en: 'GitHub API returned no PrismML release list',
+    },
+    'error.noPrismReleaseBuild': {
+      de: 'Kein PrismML-Build mit Binärdateien gefunden (ggml-org/llama.cpp Fork)',
+      en: 'No PrismML build with binaries found (ggml-org/llama.cpp fork)',
+    },
     'error.assetMissing': {
       de: 'Asset für {label} fehlt im Release {tag} ({match})',
       en: 'Asset for {label} is missing in release {tag} ({match})',

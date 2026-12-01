@@ -19,6 +19,8 @@ const modelBackend = require('../ui/model-backend');
 const { verifyDownload } = require('./integrity');
 
 const RELEASES_API = 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=25';
+/** PrismML-Release URL (ggml-org/llama.cpp mit PrismML-Fork) */
+const PRISM_RELEASES_API = 'https://api.github.com/repos/prismml-eng/llama.cpp/releases?per_page=10';
 
 /**
  * Grenzen für entpackte Archive. Ohne Budget füllt ein Archiv mit hoher
@@ -102,8 +104,9 @@ const BACKENDS = {
     experimental: true,
   },
   'linux-cuda-12.8': {
-    label: 'NVIDIA CUDA 12.8',
+    label: 'NVIDIA CUDA 12.8 (PrismML)',
     platform: 'linux', arch: 'x64',
+    prism: true,
     assets: [
       { match: /^llama-.*-bin-ubuntu-cuda-12\.8-x64\.tar\.gz$/i, required: true },
       { match: /^cudart-llama.*-bin-ubuntu-cuda-12\.8-x64\.tar\.gz$/i, required: false },
@@ -172,6 +175,72 @@ const BACKENDS = {
     onnx: true,
     experimental: true, npu: true,
     note: 'ONNXRuntime GenAI für ONNX-/NPU-Modelle (AMD Ryzen AI, Intel OpenVINO, DirectML, CPU). Braucht Python 3.10–3.12 im System.',
+  },
+  // PrismML llama.cpp Fork mit Bonsai/Q2_0/PTQ1_0 Support
+  'linux-cuda-12.4': {
+    label: 'NVIDIA CUDA 12.4 (PrismML)',
+    platform: 'linux', arch: 'x64',
+    prism: true,
+    assets: [
+      { match: /^llama-prism-b.*-bin-linux-cuda-12\.4-x64\.tar\.gz$/i, required: true },
+      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-12\.4-x64\.tar\.gz$/i, required: false },
+    ],
+    note: 'PrismML CUDA für Bonsai Modelle. Schnellster Weg für NVIDIA Linux.',
+  },
+  'linux-cuda-12.8': {
+    label: 'NVIDIA CUDA 12.8 (PrismML)',
+    platform: 'linux', arch: 'x64',
+    prism: true,
+    assets: [
+      { match: /^llama-prism-b.*-bin-linux-cuda-12\.8-x64\.tar\.gz$/i, required: true },
+      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-12\.8-x64\.tar\.gz$/i, required: false },
+    ],
+    note: 'PrismML CUDA 12.8 für Bonsai.',
+  },
+  'linux-cuda-13.3': {
+    label: 'NVIDIA CUDA 13.3 (PrismML)',
+    platform: 'linux', arch: 'x64',
+    prism: true,
+    assets: [
+      { match: /^llama-prism-b.*-bin-linux-cuda-13\.3-x64\.tar\.gz$/i, required: true },
+      { match: /^cudart-llama-prism-b.*-bin-linux-cuda-13\.3-x64\.tar\.gz$/i, required: false },
+    ],
+    note: 'PrismML CUDA 13.3 für Bonsai.',
+  },
+  'linux-vulkan': {
+    label: 'Vulkan (NVIDIA/AMD/Intel) (PrismML)',
+    platform: 'linux', arch: 'x64',
+    prism: true,
+    assets: [{ match: /^llama-prism-b.*-bin-linux-vulkan-x64\.tar\.gz$/i, required: true }],
+    note: 'PrismML Vulkan - universell, treiberunabhängig.',
+  },
+  'linux-cpu': {
+    label: 'CPU (x64) (PrismML)',
+    platform: 'linux', arch: 'x64',
+    prism: true,
+    assets: [{ match: /^llama-prism-b.*-bin-linux-x64\.tar\.gz$/i, required: true }],
+    note: 'PrismML CPU - läuft immer.',
+  },
+  'win-vulkan': {
+    label: 'Vulkan (NVIDIA/AMD/Intel) (PrismML)',
+    platform: 'win32', arch: 'x64',
+    prism: true,
+    assets: [{ match: /^llama-prism-b.*-bin-win-vulkan-x64\.zip$/i, required: true }],
+    note: 'PrismML Vulkan für Windows.',
+  },
+  'win-cpu': {
+    label: 'CPU (x64) (PrismML)',
+    platform: 'win32', arch: 'x64',
+    prism: true,
+    assets: [{ match: /^llama-prism-b.*-bin-win-cpu-x64\.zip$/i, required: true }],
+    note: 'PrismML CPU für Windows.',
+  },
+  'macos-arm64': {
+    label: 'macOS Apple Silicon (Metal) (PrismML)',
+    platform: 'darwin', arch: 'arm64',
+    prism: true,
+    assets: [{ match: /^llama-prism-b.*-bin-macos-arm64\.tar\.gz$/i, required: true }],
+    note: 'PrismML Metal für M1/M2/M3.',
   },
 };
 
@@ -255,6 +324,8 @@ function downloadToFile(url, dest, onProgress, { resume = true } = {}) {
 /* --------------------------- Release-Logik --------------------------- */
 
 let releaseCache = null;
+/** PrismML Release-Cache (ggml-org/llama.cpp mit PrismML) */
+let prismReleaseCache = null;
 
 async function latestRelease() {
   if (releaseCache && Date.now() - releaseCache.fetchedAt < 30 * 60 * 1000) return releaseCache;
@@ -279,6 +350,32 @@ async function latestRelease() {
     })),
   };
   return releaseCache;
+}
+
+/** Lädt PrismML-Release (ggml-org/llama.cpp mit PrismML-Fork) */
+async function latestPrismRelease() {
+  if (prismReleaseCache && Date.now() - prismReleaseCache.fetchedAt < 10 * 60 * 1000) return prismReleaseCache;
+  const releases = await getJson(PRISM_RELEASES_API);
+  if (!Array.isArray(releases)) throw new Error(i18n.t('error.noPrismReleaseList'));
+  // Neuester Build mit Binär-Assets für PrismML (ggml-org/llama.cpp Fork)
+  const withAssets = releases
+    .filter((r) => Array.isArray(r.assets) && r.assets.length >= 3)
+    .sort((a, b) => new Date(b.published_at) - new Date(a.published_at));
+  if (!withAssets.length) throw new Error(i18n.t('error.noPrismReleaseBuild'));
+  const rel = withAssets[0];
+  prismReleaseCache = {
+    fetchedAt: Date.now(),
+    tag: rel.tag_name,
+    publishedAt: rel.published_at,
+    htmlUrl: rel.html_url,
+    assets: rel.assets.map((a) => ({
+      name: a.name,
+      size: a.size,
+      url: a.browser_download_url,
+      sha256: (a.digest || '').replace(/^sha256:/, '') || null,
+    })),
+  };
+  return prismReleaseCache;
 }
 
 function resolveAssets(release, backendId) {
@@ -486,7 +583,7 @@ async function installBackend(backendId, { installRoot, onProgress = () => {} })
   if (def.onnx) {
     return installOnnxBackend(backendId, { installRoot, onProgress });
   }
-  const release = await latestRelease();
+  const release = await (def.prism ? latestPrismRelease() : latestRelease());
   const assets = resolveAssets(release, backendId);
 
   const targetDir = path.join(installRoot, backendId);
@@ -802,6 +899,7 @@ async function installOnnxBackend(backendId, { installRoot, onProgress = () => {
 module.exports = {
   BACKENDS,
   latestRelease,
+  latestPrismRelease,
   availableBackends,
   installBackend,
   listInstalled,
