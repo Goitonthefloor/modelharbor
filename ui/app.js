@@ -476,6 +476,7 @@ function setView(view) {
   if (view === 'models') refreshModelsView();
   if (view === 'server') refreshServerView();
   if (view === 'bench') refreshBenchView();
+  if (view === 'agent') renderAgentView();
   if (view === 'setup') renderSetup();
 }
 
@@ -1718,6 +1719,94 @@ function appendServerLog(entry) {
 }
 
 /* --------------------------- Setup --------------------------- */
+
+function renderAgentView() {
+  const body = $('#agent-body');
+  const hw = state.hw;
+  const gpus = (hw && hw.gpus ? hw.gpus : []).filter((g) => g.vramGB);
+  const best = gpus.sort((a, b) => b.vramGB - a.vramGB)[0] || null;
+  const vram = best ? best.vramGB : 0;
+  const ram = hw ? hw.totalMemGB || 0 : 0;
+
+  const card = (k) => `\n        <div class="hw-card">\n          <div class="hw-label">${esc(t('agent.modelsColClass'))}</div>\n          <div class="hw-value">${esc(t(k))}</div>\n          <div class="hw-sub">${esc(t(k + 'Needs'))} · ${esc(t('agent.modelsColFits'))} ${esc(t(k + 'Fits'))}</div>\n          <div class="hw-note">${esc(t(k + 'Note'))}</div>\n        </div>`;
+
+  const tiers = [
+    { label: 'agent.hardware.gpu8', rec: 'agent.hardware.gpu8Rec' },
+    { label: 'agent.hardware.gpu12', rec: 'agent.hardware.gpu12Rec' },
+    { label: 'agent.hardware.gpu16', rec: 'agent.hardware.gpu16Rec' },
+    { label: 'agent.hardware.gpu24', rec: 'agent.hardware.gpu24Rec' },
+    { label: 'agent.hardware.ram32', rec: 'agent.hardware.ram32Rec' },
+  ];
+
+  let yourRec = '';
+  if (vram >= 24) yourRec = t('agent.hardware.gpu24Rec');
+  else if (vram >= 16) yourRec = t('agent.hardware.gpu16Rec');
+  else if (vram >= 12) yourRec = t('agent.hardware.gpu12Rec');
+  else if (vram >= 8) yourRec = t('agent.hardware.gpu8Rec');
+  else if (ram >= 32) yourRec = t('agent.hardware.ram32Rec');
+  else yourRec = t('agent.model.cpuOnly');
+
+  const cpu = hw ? String(hw.cpuModel || '').replace(/\(R\)|\(TM\)/g, '').replace(/\s+/g, ' ').trim() : '';
+  const hwLine = best
+    ? `${cpu ? cpu + ' · ' : ''}${esc(t('setup.vram', { label: best.vramLabel || best.vramGB + ' GB' }))} · ${ram} GB RAM`
+    : `${cpu ? cpu + ' · ' : ''}${esc(t('agent.model.noneDetected'))} · ${ram} GB RAM`;
+
+  body.innerHTML = `
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.readyTitle'))}</h2>
+      <p class="section-text">${esc(t('agent.readyText'))}</p>
+      <div class="agent-steps">
+        <div class="agent-step"><strong>${esc(t('agent.how1Title'))}</strong><p>${esc(t('agent.how1Text'))}</p></div>
+        <div class="agent-step"><strong>${esc(t('agent.how2Title'))}</strong><p>${esc(t('agent.how2Text'))}</p></div>
+        <div class="agent-step"><strong>${esc(t('agent.how3Title'))}</strong><p>${esc(t('agent.how3Text'))}</p></div>
+        <div class="agent-step"><strong>${esc(t('agent.how4Title'))}</strong><p>${esc(t('agent.how4Text'))}</p></div>
+      </div>
+    </div>
+
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.requirementsTitle'))}</h2>
+      <ul class="agent-reqs">
+        <li>${esc(t('agent.requirement1'))}</li>
+        <li>${esc(t('agent.requirement2'))}</li>
+        <li>${esc(t('agent.requirement3'))}</li>
+        <li>${esc(t('agent.requirement4'))}</li>
+      </ul>
+    </div>
+
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.modelsTitle'))}</h2>
+      <p class="section-text">${esc(t('agent.modelsHint'))}</p>
+      <div class="hw-grid">${card('agent.model.mid')}${card('agent.model.large')}${card('agent.model.moe')}${card('agent.model.small')}</div>
+    </div>
+
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.hardwareTitle'))}</h2>
+      <table class="bench-table">
+        <thead><tr>
+          <th>${esc(t('agent.modelsColClass'))}</th>
+          <th>${esc(t('agent.modelsColFits'))}</th>
+        </tr></thead>
+        <tbody>
+          ${tiers.map((x) => `<tr><td>${esc(t(x.label))}</td><td>${esc(t(x.rec))}</td></tr>`).join('')}
+        </tbody>
+      </table>
+      <div class="agent-you">
+        <strong>${esc(t('agent.model.yourHardware'))} · ${hwLine}</strong>
+        <div>${esc(t('agent.model.recommend'))}: ${esc(yourRec)}</div>
+        <div class="hw-note">${esc(t('agent.model.recommendHint'))}</div>
+      </div>
+    </div>
+
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.visionTitle'))}</h2>
+      <p class="section-text">${esc(t('agent.visionText'))}</p>
+    </div>
+
+    <div class="agent-section">
+      <h2 class="section-title">${esc(t('agent.toolsTitle'))}</h2>
+      <p class="section-text">${esc(t('agent.toolsText'))}</p>
+    </div>`;
+}
 
 function renderSetup() {
   const body = $('#setup-body');

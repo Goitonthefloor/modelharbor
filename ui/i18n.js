@@ -30,6 +30,7 @@
     'nav.server': { de: 'Server', en: 'Server' },
     'nav.bench': { de: 'Benchmark', en: 'Benchmark' },
     'nav.setup': { de: 'Einrichtung', en: 'Setup' },
+    'nav.agent': { de: 'Agent', en: 'Agent' },
 
     /* ----------------------------- Sidebar ----------------------------- */
     'sidebar.detecting': { de: 'Hardware wird erkannt …', en: 'Detecting hardware …' },
@@ -209,6 +210,123 @@
     'bench.progress': { de: 'Läuft: {name} ({done}/{total}) …', en: 'Running: {name} ({done}/{total}) …' },
     'bench.finishing': { de: 'Werte werden gespeichert …', en: 'Saving results …' },
     'bench.prefillShort': { de: 'Prefill', en: 'Prefill' },
+
+    /* ----------------------------- Agent (Mini-Agent / Computer-Nutzung) ----------------------------- */
+    'agent.title': { de: 'Agent', en: 'Agent' },
+    'agent.subtitle': {
+      de: 'Das Modell bedient den PC — du sagst in Sprache, was passieren soll, das Modell führt es lokal aus.',
+      en: 'The model operates the PC — you say in natural language what should happen, the model runs it locally.',
+    },
+    'agent.statusTitle': { de: 'Status', en: 'Status' },
+    'agent.readyTitle': { de: 'So funktioniert der Mini-Agent', en: 'How the mini-agent works' },
+    'agent.readyText': {
+      de: 'Ein Mini-Agent verbindet das lokale Modell mit dem Rechner: Du beschreibst die Aufgabe in einem Satz, das Modell zerlegt sie in einzelne Schritte und steuert den PC dafür. Es macht Screenshots vom Bildschirm, klickt, tippt und öffnet Programme — so wie ein Mensch am Schreibtisch, nur auf Basis deiner Anweisung.',
+      en: 'A mini-agent connects the local model with the computer: you describe the task in a sentence, the model breaks it into single steps and operates the PC for it. It takes screenshots of the screen, clicks, types and opens programs — like a human at a desk, but driven by your instruction.',
+    },
+    'agent.how1Title': { de: '1 · Aufgabe in Sprache', en: '1 · Task in natural language' },
+    'agent.how1Text': {
+      de: 'Du schreibst z. B. „Öffne den Taschenrechner und rechne 12 mal 47“. Das Modell braucht dafür kein fertiges Skript — es versteht den Wunsch direkt.',
+      en: 'You type e.g. “Open the calculator and compute 12 times 47”. The model needs no pre-made script — it understands the request directly.',
+    },
+    'agent.how2Title': { de: '2 · Modell plant Schritte', en: '2 · Model plans steps' },
+    'agent.how2Text': {
+      de: 'Das Modell überlegt, welche Aktionen nötig sind (Programm starten, Fenster finden, klicken, eingeben) und wählt dafür Werkzeuge aus.',
+      en: 'The model works out which actions are needed (start a program, find a window, click, type) and picks tools for them.',
+    },
+    'agent.how3Title': { de: '3 · Ausführung auf dem PC', en: '3 · Execution on the PC' },
+    'agent.how3Text': {
+      de: 'Der Agent macht einen Screenshot, erkennt die Bildschirminhalte und führt die Aktion aus. Nach jedem Schritt prüft er das Ergebnis per neuem Screenshot, bis die Aufgabe erledigt ist.',
+      en: 'The agent takes a screenshot, recognizes the screen content and performs the action. After each step it re-checks the result with a new screenshot until the task is done.',
+    },
+    'agent.how4Title': { de: '4 · Bericht', en: '4 · Report' },
+    'agent.how4Text': {
+      de: 'Zum Schluss fasst das Modell zusammen, was es getan hat — und du kannst nachjustieren oder abbrechen.',
+      en: 'Finally the model summarizes what it did — and you can adjust or cancel.',
+    },
+    'agent.requirementsTitle': { de: 'Anforderungen', en: 'Requirements' },
+    'agent.requirement1': {
+      de: 'Vision-fähiges Modell (kann Screenshots „sehen“) — sonst erkennt es den Bildschirm nicht.',
+      en: 'A vision-capable model (can “see” screenshots) — otherwise it cannot read the screen.',
+    },
+    'agent.requirement2': {
+      de: 'Tool-/Function-Calling oder strukturierte JSON-Ausgabe, damit es Aktionen ansteuern kann.',
+      en: 'Tool/function calling or structured JSON output so it can drive actions.',
+    },
+    'agent.requirement3': {
+      de: 'Großzügiger Kontext (mind. 8k, besser 16k+), damit mehrere Screenshots und die Aufgabe in den Kontext passen.',
+      en: 'A generous context (at least 8k, better 16k+) so several screenshots and the task fit into context.',
+    },
+    'agent.requirement4': {
+      de: 'Genügend VRAM/RAM, damit das Modell flüssig antwortet — Computer-Nutzung ist eine Kette vieler Einzelschritte.',
+      en: 'Enough VRAM/RAM so the model responds fluidly — computer use is a long chain of small steps.',
+    },
+    'agent.modelsTitle': { de: 'Geeignete Modell-Klassen', en: 'Suitable model classes' },
+    'agent.modelsHint': {
+      de: 'Die Eignung hängt von deiner Hardware ab (VRAM und Arbeitsspeicher), nicht nur vom Modellnamen. Diese Tabelle sortiert die Klassen danach, was wofür reicht.',
+      en: 'Suitability depends on your hardware (VRAM and system RAM), not just the model name. This table sorts the classes by what works for which setup.',
+    },
+    'agent.modelsColClass': { de: 'Modell-Klasse', en: 'Model class' },
+    'agent.modelsColNeeds': { de: 'Braucht', en: 'Needs' },
+    'agent.modelsColFits': { de: 'Läuft gut ab', en: 'Runs well from' },
+    'agent.modelsColNote': { de: 'Hinweis', en: 'Note' },
+    'agent.model.mid': { de: 'Mittelgroß · 7–9B', en: 'Mid-size · 7–9B' },
+    'agent.model.midNeeds': { de: '8 GB VRAM', en: '8 GB VRAM' },
+    'agent.model.midFits': { de: '12 GB VRAM', en: '12 GB VRAM' },
+    'agent.model.midNote': {
+      de: 'Gut für Alltag und einfache PC-Aufgaben. Läuft schnell und zuverlässig.',
+      en: 'Great for everyday use and simple PC tasks. Fast and reliable.',
+    },
+    'agent.model.large': { de: 'Groß · 14–32B (aktiv ~3–9B)', en: 'Large · 14–32B (active ~3–9B)' },
+    'agent.model.largeNeeds': { de: '12–16 GB VRAM oder 32 GB RAM', en: '12–16 GB VRAM or 32 GB RAM' },
+    'agent.model.largeFits': { de: '16 GB VRAM', en: '16 GB VRAM' },
+    'agent.model.largeNote': {
+      de: 'Bessere Planung und Schrittfolgen — spürbar stärker beim Zerlegen komplexer Aufgaben.',
+      en: 'Better planning and step sequencing — noticeably stronger at breaking down complex tasks.',
+    },
+    'agent.model.moe': { de: 'MoE · große Klasse (z. B. 30B A3B)', en: 'MoE · large class (e.g. 30B A3B)' },
+    'agent.model.moeNeeds': { de: '16–24 GB VRAM', en: '16–24 GB VRAM' },
+    'agent.model.moeFits': { de: '24 GB VRAM', en: '24 GB VRAM' },
+    'agent.model.moeNote': {
+      de: 'Hohe Qualität, aber nur wenige aktive Parameter je Token — sehr gut, wenn der Speicher es hergibt.',
+      en: 'High quality but few active parameters per token — excellent if memory allows.',
+    },
+    'agent.model.small': { de: 'Klein · ≤4B', en: 'Small · ≤4B' },
+    'agent.model.smallNeeds': { de: '4–6 GB VRAM oder CPU', en: '4–6 GB VRAM or CPU' },
+    'agent.model.smallFits': { de: '8 GB VRAM', en: '8 GB VRAM' },
+    'agent.model.smallNote': {
+      de: 'Nur für sehr einfache, stark strukturierte Aufgaben — stolpert über unerwartete Bildschirme.',
+      en: 'Only for very simple, strongly structured tasks — stumbles on unexpected screens.',
+    },
+    'agent.model.yourHardware': { de: 'Deine Hardware', en: 'Your hardware' },
+    'agent.model.noneDetected': { de: 'keine GPU erkannt', en: 'no GPU detected' },
+    'agent.model.cpuOnly': { de: 'nur CPU (langsam)', en: 'CPU only (slow)' },
+    'agent.model.recommend': { de: 'Empfehlung für dich', en: 'Recommended for you' },
+    'agent.model.recommendHint': {
+      de: 'Fasse dich fürs Ausprobieren an die kleinere Klasse — Computer-Nutzung ist iterativ, schnell schlägt groß am Anfang.',
+      en: 'Stick to the smaller class to start — computer use is iterative, and speed beats size at first.',
+    },
+    'agent.visionTitle': { de: 'Vision-Hinweis', en: 'Vision note' },
+    'agent.visionText': {
+      de: 'Computer-Nutzung ist ohne Vision nicht möglich: Das Modell muss den Bildschirm sehen. Modelle ohne Vision-Projektor (mmproj) können höchstens Dateien lesen oder Befehle ausgeben, aber nicht den Bildschirm bedienen.',
+      en: 'Computer use is impossible without vision: the model must see the screen. Models without a vision projector (mmproj) can at most read files or issue commands, but cannot operate the screen.',
+    },
+    'agent.toolsTitle': { de: 'Werkzeuge, die der Agent bekommt', en: 'Tools the agent is given' },
+    'agent.toolsText': {
+      de: 'Screenshot, Klick, Text eingeben, Tasten drücken, Dateien/Ordner öffnen, Terminal-Befehle, Fenster steuern und Zwischenablage. Diese Bausteine werden vom Modell per Function-Calling angesteuert.',
+      en: 'Screenshot, click, type, key press, open files/folders, run terminal commands, manage windows and the clipboard. The model drives these via function calling.',
+    },
+    'agent.hardwareTitle': { de: 'Hardware-Klassen', en: 'Hardware tiers' },
+    'agent.hardware.gpu8': { de: '8 GB GPU', en: '8 GB GPU' },
+    'agent.hardware.gpu8Rec': { de: '7–9B mit Vision', en: '7–9B with vision' },
+    'agent.hardware.gpu12': { de: '12 GB GPU', en: '12 GB GPU' },
+    'agent.hardware.gpu12Rec': { de: '8B schnell / 14–32B mit Offload', en: '8B fast / 14–32B with offload' },
+    'agent.hardware.gpu16': { de: '16 GB GPU', en: '16 GB GPU' },
+    'agent.hardware.gpu16Rec': { de: '14–32B flüssig', en: '14–32B fluid' },
+    'agent.hardware.gpu24': { de: '24 GB GPU', en: '24 GB GPU' },
+    'agent.hardware.gpu24Rec': { de: 'Große MoE-Klasse', en: 'Large MoE class' },
+    'agent.hardware.ram32': { de: '32 GB RAM, keine GPU', en: '32 GB RAM, no GPU' },
+    'agent.hardware.ram32Rec': { de: '7–9B im RAM (langsam, aber möglich)', en: '7–9B in RAM (slow, but possible)' },
+
     'models.externalTitle': {
       de: 'Aus einem zusätzlichen Ordner — laden ja, löschen nein',
       en: 'From an additional folder — load yes, delete no',

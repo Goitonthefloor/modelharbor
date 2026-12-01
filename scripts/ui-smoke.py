@@ -299,7 +299,7 @@ with sync_playwright() as p:
                calls: window.__settingsCalls.filter(c => c.language) };
     }""")
     check("i18n: Sprachwechsel auf Englisch rendert sofort um",
-          i18n_en["lang"] == "en" and i18n_en["nav"] == ["Chat", "Models", "Server", "Benchmark", "Setup"]
+          i18n_en["lang"] == "en" and i18n_en["nav"] == ["Chat", "Models", "Server", "Benchmark", "Agent", "Setup"]
           and "Settings" in i18n_en["titles"] and "Your system" in i18n_en["titles"]
           and i18n_en["modelsTitle"] == "Models"
           and i18n_en["hint"] == "Load a model to start chatting"
@@ -313,7 +313,7 @@ with sync_playwright() as p:
       return { lang: document.documentElement.lang, nav, calls: window.__settingsCalls.filter(c => c.language) };
     }""")
     check("i18n: Rueckwechsel auf Deutsch",
-          i18n_back["lang"] == "de" and i18n_back["nav"] == ["Chat", "Modelle", "Server", "Benchmark", "Einrichtung"]
+          i18n_back["lang"] == "de" and i18n_back["nav"] == ["Chat", "Modelle", "Server", "Benchmark", "Agent", "Einrichtung"]
           and any(c["language"] == "de" for c in i18n_back["calls"]),
           json.dumps(i18n_back, ensure_ascii=False))
 
@@ -419,6 +419,27 @@ with sync_playwright() as p:
     check("Langer Herkunftspfad bricht um statt ueberzulaufen",
           longpath["wrap"] == "anywhere" and longpath["overflow"] <= 1 and longpath["showsPath"],
           json.dumps(longpath, ensure_ascii=False))
+
+    # Feature: Agent-View (Mini-Agent / Computer-Nutzung) rendert Hinweise + Hardware-Empfehlung
+    page.evaluate("setView('agent')")
+    page.wait_for_timeout(250)
+    agent = page.evaluate("""() => {
+      const body = document.querySelector('#agent-body');
+      const titles = [...body.querySelectorAll('.section-title')].map(e => e.textContent.trim());
+      const hasRec = [...body.querySelectorAll('.agent-you')].some(e => e.textContent.includes('Empfehlung für dich'));
+      const hasHardware = body.textContent.includes('Test CPU');
+      const hasVision = body.textContent.includes('Vision');
+      const hasTools = body.textContent.includes('Screenshot');
+      const rows = body.querySelectorAll('.bench-table tbody tr').length;
+      const cards = body.querySelectorAll('.agent-section .hw-card').length;
+      return { titles, hasRec, hasHardware, hasVision, hasTools, rows, cards };
+    }""")
+    check("Agent-View: Hinweissektionen + Hardware-Empfehlung gerendert",
+          agent["hasRec"] and agent["hasHardware"] and agent["hasVision"] and agent["hasTools"]
+          and agent["rows"] == 5 and agent["cards"] == 4
+          and "So funktioniert der Mini-Agent" in agent["titles"]
+          and "Anforderungen" in agent["titles"] and "Geeignete Modell-Klassen" in agent["titles"],
+          json.dumps(agent, ensure_ascii=False))
 
     page.evaluate("setView('setup')")
     page.wait_for_timeout(250)
@@ -563,8 +584,8 @@ with sync_playwright() as p:
 
     # Feature: Server-Tab (API fuer Agenten) inkl. LAN-Schalter
     nav_order = page.evaluate("() => [...document.querySelectorAll('.nav-item')].map(b => b.dataset.view)")
-    check("Navigation: Server zwischen Modelle und Benchmark, Einrichtung zuletzt",
-          nav_order == ["chat", "models", "server", "bench", "setup"], json.dumps(nav_order))
+    check("Navigation: Server zwischen Modelle und Benchmark, Agent davor, Einrichtung zuletzt",
+          nav_order == ["chat", "models", "server", "bench", "agent", "setup"], json.dumps(nav_order))
 
     page.evaluate("setView('server')")
     page.wait_for_timeout(500)

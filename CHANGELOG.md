@@ -2,6 +2,16 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.7] - 2026-12-02
+
+### Added
+
+- **Agent-View (Mini-Agent / Computer-Nutzung).** Neuer Reiter „Agent“ erklärt, wie das lokale
+  Modell den PC bedienen kann: du beschreibst die Aufgabe in Sprache, das Modell plant Schritte
+  und steuert den Bildschirm. Der Hinweistext umfasst Funktionsweise, Anforderungen (Vision,
+  Tool-Calling, Kontext, Speicher), Werkzeuge und eine nach Hardware-Klassen sortierte
+  Modell-Empfehlung (VRAM/RAM), inkl. deiner konkreten Hardware-Zeile.
+
 ## [2.0.0] - 2026-11-24
 
 ### Added

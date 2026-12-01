@@ -443,6 +443,19 @@ button, input, textarea, select { font-family: inherit; font-size: inherit; colo
 .hw-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); margin-bottom: 6px; }
 .hw-value { font-size: 14.5px; font-weight: 560; line-height: 1.35; }
 .hw-sub { font-size: 11.8px; color: var(--muted); margin-top: 4px; }
+.hw-note { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+
+/* --------------------------- Agent (Mini-Agent / Computer-Nutzung) --------------------------- */
+.agent-section { margin-bottom: 26px; }
+.agent-section .section-text { font-size: 13px; line-height: 1.6; color: var(--text-dim); margin: 0 0 12px; }
+.agent-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.agent-step { background: var(--panel); border: 1px solid var(--border-soft); border-radius: 12px; padding: 13px 14px; }
+.agent-step strong { font-size: 12.5px; display: block; margin-bottom: 6px; }
+.agent-step p { font-size: 12px; line-height: 1.5; color: var(--muted); margin: 0; }
+.agent-reqs { margin: 0; padding-left: 18px; }
+.agent-reqs li { font-size: 13px; line-height: 1.6; margin-bottom: 8px; }
+.agent-you { margin-top: 12px; background: var(--panel); border: 1px solid var(--border-soft); border-radius: 12px; padding: 13px 16px; font-size: 13px; line-height: 1.6; }
+.agent-you > strong { display: block; margin-bottom: 4px; }
 .hw-list { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-dim); }
 .hw-list li { padding: 3px 0; border-top: 1px solid var(--border-soft); }
 .hw-list li:first-child { border-top: none; }
