@@ -32,6 +32,10 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"></path><path d="M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"></path></svg>
           <span data-i18n="nav.models">Modelle</span>
         </button>
+        <button class="nav-item" data-view="images">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><circle cx="8.5" cy="9.5" r="1.6"></circle><path d="m4 17 5-4.5 4.5 4 3-2.5L20 17"></path></svg>
+          <span data-i18n="nav.images">Bilder</span>
+        </button>
         <button class="nav-item" data-view="server">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"></rect><rect x="3" y="13" width="18" height="7" rx="2"></rect><path d="M7 7.5h.01M7 16.5h.01"></path></svg>
           <span data-i18n="nav.server">Server</span>
@@ -153,6 +157,20 @@
         </div>
       </section>
 
+      <!-- ============ BILDER ============ -->
+      <section class="view" id="view-images">
+        <header class="page-head">
+          <div>
+            <h1 data-i18n="img.title">Bildgenerierung</h1>
+            <p class="page-sub" data-i18n="img.subtitle">Lokale Bildmodelle, direkt in ModelHarbor</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn btn-ghost" id="img-refresh" data-i18n="img.refresh">Aktualisieren</button>
+          </div>
+        </header>
+        <div id="img-body"></div>
+      </section>
+
       <!-- ============ SERVER ============ -->
       <section class="view" id="view-server">
         <header class="page-head">
@@ -262,6 +280,19 @@
       </form>
     </div>
   </dialog>
+  <dialog id="img-viewer-dialog" aria-labelledby="img-viewer-caption">
+    <div class="dialog-body img-viewer-body">
+      <img id="img-viewer-img" alt="">
+      <p class="img-viewer-caption" id="img-viewer-caption"></p>
+      <p class="muted" id="img-viewer-meta"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-danger-ghost" id="img-viewer-delete" data-i18n="img.gallery.delete">Löschen</button>
+        <button type="button" class="btn btn-ghost" id="img-viewer-reuse" data-i18n="img.gallery.reuse">Prompt übernehmen</button>
+        <button type="button" class="btn btn-ghost" id="img-viewer-reveal" data-i18n="img.gallery.reveal">Im Ordner zeigen</button>
+        <button type="button" class="btn btn-primary" id="img-viewer-close" data-i18n="common.close">Schließen</button>
+      </div>
+    </div>
+  </dialog>
   <script src="i18n.js"></script>
   <script src="kvcache.js"></script>
   <script src="server-snippets.js"></script>
@@ -273,6 +304,7 @@
   <!-- Ohne Electron-Preload (headless Webmodus) baut dieses Skript dieselbe
        window.api-Brücke über HTTP; in der Desktop-App tut es nichts. -->
   <script src="webapi.js"></script>
+  <script src="images.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

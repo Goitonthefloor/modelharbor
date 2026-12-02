@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, shell, dialog, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
@@ -17,6 +17,7 @@ const attachments = require('./attachments');
 const benchmarks = require('./benchmarks');
 const sc = require('./server-config');
 const gguf = require('./gguf-meta');
+const images = require('./image-service');
 const { PRESETS } = require('./presets');
 const i18n = require('../ui/i18n');
 
@@ -29,6 +30,7 @@ let hwCache = null;
 let hwCacheTime = 0;
 let activeDownload = null;
 let activeUpdate = null;
+let imageService = null;
 
 /* --------------------------- Settings --------------------------- */
 
@@ -98,6 +100,17 @@ function defaultSettings() {
     // sonst die ID eines installierten Backends (z. B. 'linux-vulkan').
     backendPreference: 'auto',
     server: { ...sc.DEFAULTS },
+    // Bilder-Tab: eigene Ordner, ComfyUI-Ziel und Altersbestätigung. Die Pfade
+    // bleiben leer, damit image-service sie aus dem App-Datenordner ableitet.
+    images: {
+      paths: {},
+      comfy: { url: 'http://127.0.0.1:8188', dir: '' },
+      adultConfirmed: false,
+      engineId: null,
+      modelId: null,
+      workflowId: null,
+      params: {},
+    },
   };
 }
 
@@ -574,6 +587,41 @@ function registerIpc() {
     return settings.modelsDir;
   });
 
+  /* ----------------------------- Bilder ----------------------------- */
+
+  handle('images:catalog', () => imageService.catalog());
+  handle('images:status', () => imageService.status());
+  handle('images:load', (_e, modelId) => imageService.loadModel(modelId));
+  handle('images:unload', () => imageService.unload());
+  handle('images:generate', (_e, payload) => imageService.generate(payload));
+  handle('images:job', (_e, jobId) => imageService.jobStatus(jobId));
+  handle('images:cancelJob', (_e, jobId) => imageService.cancelJob(jobId));
+  handle('images:engineInstall', (_e, engineId) => imageService.installEngine(engineId));
+  handle('images:engineRemove', (_e, engineId) => imageService.removeEngine(engineId));
+  handle('images:modelDownload', (_e, modelId) => imageService.downloadModel(modelId));
+  handle('images:modelDelete', (_e, modelId) => imageService.deleteModel(modelId));
+  handle('images:cancelDownload', () => imageService.cancelDownload());
+  handle('images:gallery', () => imageService.gallery());
+  handle('images:thumb', (_e, id) => imageService.thumb(id));
+  handle('images:full', (_e, id) => imageService.full(id));
+  handle('images:deleteImage', (_e, id) => imageService.deleteImage(id));
+  handle('images:revealImage', async (_e, id) => {
+    shell.showItemInFolder(await imageService.revealImage(id));
+    return true;
+  });
+  handle('images:saveSettings', (_e, patch) => imageService.saveSettings(patch || {}));
+  handle('images:checkComfy', (_e, url) => imageService.checkComfy(url));
+  handle('images:comfyCheckpoints', () => imageService.comfyCheckpoints());
+  handle('images:comfyStart', (_e, dir) => imageService.startComfy(dir));
+  handle('images:openDir', async (_e, which) => {
+    const paths = imageService.paths();
+    const dir = which === 'models' ? paths.modelsDir
+      : which === 'backends' ? paths.backendsDir : paths.imagesDir;
+    await fsp.mkdir(dir, { recursive: true });
+    await shell.openPath(dir);
+    return dir;
+  });
+
   // Update-Check gegen GitHub-Releases
   handle('update:check', async () =>
     updater.checkForUpdate({ currentVersion: app.getVersion(), platform: process.platform }));
@@ -623,6 +671,13 @@ if (!gotLock) {
     app.setAppUserModelId('com.modelharbor.app');
     loadSettings();
     modelSettingsStore = await ms.readStore(modelSettingsFile());
+    imageService = images.createImageService({
+      dataDir: userDataDir(),
+      getSettings: () => settings,
+      saveSettings,
+      scanHardware: () => scanHardwareCached(),
+      nativeImage,
+    });
     // Nach einem Absturz können llama-server-Prozesse liegenbleiben
     server.cleanupOrphans(settings.backendsDir).catch(() => {});
     registerIpc();
@@ -651,6 +706,7 @@ if (!gotLock) {
     if (quitting) return;
     event.preventDefault();
     try { await server.stopServer(); } catch { /* ignore */ }
+    try { imageService?.stop(); } catch { /* ignore */ }
     quitting = true;
     app.quit();
   });
