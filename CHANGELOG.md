@@ -2,6 +2,32 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.9] - 2026-12-02
+
+### Fixed
+
+- **UI komplett defekt nach Build (Hotfix).** Doppelte `id="srv-log"` in `renderServer()` ließ `document.getElementById()` fehlschlagen und Event-Listener nicht mehr greifen — nichts war anklickbar. Duplikat entfernt.
+- **CSS-Duplikate** durch fehlerhaften Patch: ~30× wiederholte `.agent-body` / `.agent-section` Regeln bereinigt.
+
+## [2.0.8] - 2026-12-02
+
+### Added
+
+- **RAM-Indikator** im Server-Tab: Zeigt die aktuelle Speicherauslastung mit farbkodiertem Balken (grün/orange/rot)
+- **Token-Counter** für Prompt-Verarbeitung: Live-Anzeige der verarbeiteten Tokens (wie LM Studio)
+- **Horizontales Scrollen** in der Agent-Ansicht für bessere Skalierbarkeit
+- **Logs neu positioniert**: Direkt unter der Modellauswahl im Server-Tab
+
+### Preview
+
+- Neue Module für Bildgenerierung hinzugefügt (image-service, image-download, image-logic, image-models, image-data)
+- Tests für Bildgenerierungs-Logik
+
+### Changed
+
+- UI-Übersetzungen aktualisiert (i18n)
+- Code-Struktur für Bildgenerierung vorbereitet
+
 ## [2.0.7] - 2026-12-02
 
 ### Added

@@ -1615,11 +1615,6 @@ function renderServer() {
     <div class="card srv-card">
       <div class="card-title">${esc(t('server.agents'))}</div>
       <div id="srv-agents"></div>
-    </div>
-
-    <div class="card srv-card">
-      <div class="card-title">${esc(t('server.logs'))}</div>
-      <pre class="srv-log" id="srv-log"></pre>
     </div>`;
 
   // Eingaben wirken sofort (change/blur), nicht bei jedem Tastendruck.
