@@ -1566,9 +1566,18 @@ function renderServer() {
           placeholder="0" aria-label="${esc(t('server.ctx'))}" title="${esc(t('server.ctxHint'))}">
         <button class="btn btn-primary" id="srv-start" data-act="srv-start">${esc(t('server.start'))}</button>
         <button class="btn btn-danger-ghost" id="srv-stop" data-act="srv-stop">${esc(t('server.stop'))}</button>
-      </div>` : `<p class="srv-note">${esc(t('server.noModels'))}</p>`}`
+      </div>` : `<p class="srv-note">${esc(t('server.noModels'))}</p>`}
       ${models.length ? `
-      <div class="ram-indicator" id="ram-indicator"></div>` : ''}`
+      <div class="ram-indicator" id="ram-indicator"></div>` : ''}
+      ${models.length ? `
+      <div class="settings-row">
+        <div class="settings-label"><strong>${esc(t('server.backend'))}</strong><span>${esc(isOnnxModel ? t('server.backendOnnxHint') : t('server.backendHint'))}</span></div>
+        <select id="srv-backend" class="srv-select srv-backend" aria-label="${esc(t('server.backend'))}"${isOnnxModel || !llamaBackends.length ? ' disabled' : ''}>
+          ${isOnnxModel ? `<option>${esc(t('server.backendOnnx'))}</option>` : backendOptions}
+        </select>
+      </div>` : ''}
+      ${state.server.running && state.server.backend ? `<p class="srv-hint">${esc(t('server.backendRunning'))}: ${runningBackendBadge(state.server.backend)}</p>` : ''}
+      <p class="srv-hint">${esc(t('server.chatUsesSame'))}</p>
     </div>
 
     <div class="card srv-card">
@@ -1583,6 +1592,7 @@ function renderServer() {
 
     <div class="card srv-card">
       <div class="card-title">${esc(t('server.access'))}</div>
+      <div class="settings-row">
         <div class="settings-label"><strong>${esc(t('server.port'))}</strong><span>${esc(t('server.portHint'))}</span></div>
         <input type="number" class="num-input" id="srv-port" min="1024" max="65535" step="1" value="${esc(cfg.port)}">
       </div>

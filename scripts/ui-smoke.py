@@ -78,7 +78,9 @@ def check(name, ok, detail=""):
 
 with sync_playwright() as p:
     browser = p.chromium.launch()
-    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    # bypass_csp: die Seite setzt eine strikte CSP ohne 'unsafe-eval'; Playwrights
+    # String-Predicates (wait_for_function) wuerden daran scheitern.
+    page = browser.new_page(viewport={"width": 1280, "height": 800}, bypass_csp=True)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
@@ -299,7 +301,7 @@ with sync_playwright() as p:
                calls: window.__settingsCalls.filter(c => c.language) };
     }""")
     check("i18n: Sprachwechsel auf Englisch rendert sofort um",
-          i18n_en["lang"] == "en" and i18n_en["nav"] == ["Chat", "Models", "Server", "Benchmark", "Agent", "Setup"]
+          i18n_en["lang"] == "en" and i18n_en["nav"] == ["Chat", "Models", "Images", "Server", "Benchmark", "Agent", "Setup"]
           and "Settings" in i18n_en["titles"] and "Your system" in i18n_en["titles"]
           and i18n_en["modelsTitle"] == "Models"
           and i18n_en["hint"] == "Load a model to start chatting"
@@ -313,7 +315,7 @@ with sync_playwright() as p:
       return { lang: document.documentElement.lang, nav, calls: window.__settingsCalls.filter(c => c.language) };
     }""")
     check("i18n: Rueckwechsel auf Deutsch",
-          i18n_back["lang"] == "de" and i18n_back["nav"] == ["Chat", "Modelle", "Server", "Benchmark", "Agent", "Einrichtung"]
+          i18n_back["lang"] == "de" and i18n_back["nav"] == ["Chat", "Modelle", "Bilder", "Server", "Benchmark", "Agent", "Einrichtung"]
           and any(c["language"] == "de" for c in i18n_back["calls"]),
           json.dumps(i18n_back, ensure_ascii=False))
 
@@ -585,7 +587,7 @@ with sync_playwright() as p:
     # Feature: Server-Tab (API fuer Agenten) inkl. LAN-Schalter
     nav_order = page.evaluate("() => [...document.querySelectorAll('.nav-item')].map(b => b.dataset.view)")
     check("Navigation: Server zwischen Modelle und Benchmark, Agent davor, Einrichtung zuletzt",
-          nav_order == ["chat", "models", "server", "bench", "agent", "setup"], json.dumps(nav_order))
+          nav_order == ["chat", "models", "images", "server", "bench", "agent", "setup"], json.dumps(nav_order))
 
     page.evaluate("setView('server')")
     page.wait_for_timeout(500)

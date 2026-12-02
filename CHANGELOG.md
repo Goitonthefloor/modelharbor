@@ -2,12 +2,25 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.10] - 2026-12-02
+
+### Fixed
+
+- **UI reagierte auf nichts (echter Fix).** `ui/app.js` hatte einen Syntaxfehler: zwei überzählige Backticks in `renderServer()` beendeten das Template-Literal zu früh (`SyntaxError: Unexpected token '{'`, Zeile 1570). Das gesamte Renderer-Skript lud nicht — kein `init()`, keine Event-Listener, nichts anklickbar. Backticks korrigiert; `node --check ui/app.js` grün.
+- **CSS-Duplikate wirklich entfernt.** Der 2.0.9-„Fix" hatte `styles.css` gar nicht committet; ~25× wiederholte `.agent-body`/`.agent-section`-Regeln samt kaputter `} / Computer-Nutzung) ---*/`-Zeile waren weiter im Build. Jetzt bereinigt, Klammerbilanz 391/391.
+- **Backend-Auswahl im Server-Tab wiederhergestellt.** Der Merge aus `feat/image-generation` hatte den `#srv-backend`-Selector, den „läuft gerade"-Badge und den `chatUsesSame`-Hinweis verloren. Wieder eingefügt.
+- **Access-Karte:** fehlendes `settings-row`-Div beim Port-Feld repariert.
+
+### Changed
+
+- `scripts/ui-smoke.py`: Nav-Assertions (de/en/Reihenfolge) um den neuen „Bilder"/„Images"-Tab erweitert.
+
 ## [2.0.9] - 2026-12-02
 
 ### Fixed
 
-- **UI komplett defekt nach Build (Hotfix).** Doppelte `id="srv-log"` in `renderServer()` ließ `document.getElementById()` fehlschlagen und Event-Listener nicht mehr greifen — nichts war anklickbar. Duplikat entfernt.
-- **CSS-Duplikate** durch fehlerhaften Patch: ~30× wiederholte `.agent-body` / `.agent-section` Regeln bereinigt.
+- Doppelte `id="srv-log"` in `renderServer()` entfernt (ein Duplikat weniger im DOM).
+- **Nicht wirksam:** Der CSS-Fix war in diesem Release nicht enthalten, und der eigentliche Auslöser (Syntaxfehler in `app.js`) blieb. Siehe 2.0.10.
 
 ## [2.0.8] - 2026-12-02
 
