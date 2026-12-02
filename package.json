@@ -2,7 +2,7 @@
   "name": "modelharbor",
   "productName": "ModelHarbor",
   "desktopName": "modelharbor.desktop",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "Lokale KI-Chatmodelle mit einem Klick: Hardware-Erkennung, passende Modellvorschläge, HuggingFace-Download und fertige Presets.",
   "main": "electron/main.js",
   "bin": {
