@@ -2,6 +2,19 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.11] - 2026-12-02
+
+### Fixed — Bilder-Maske: alle Buttons waren tot
+
+- **`bind()` wurde nie aufgerufen.** `#img-body` steht bereits im `index.html`, deshalb lief der `if (!body)`-Zweig in `render()` nie — und `bind()` hing an genau diesem Zweig. Ergebnis: keine `click`/`input`/`change`-Listener auf der gesamten Bilder-Maske. Filter-Chips (inkl. 18+) und alle Download-Buttons reagierten nicht. `bind()` läuft jetzt einmalig über `state.bound`.
+- **18+-Filter:** `state.catalog.settings` wird vor dem Schreiben defensiv initialisiert (sonst `TypeError` beim Bestätigen, wenn der Katalog keine `settings` liefert).
+- **Button „Laden" warf `TypeError`:** der Renderer rief `api().loadModel()` auf, im preload heißt die Methode `load()`.
+- **Galerie-Kacheln waren nicht anklickbar:** `data-gallery-item` wurde im `closest()`-Selektor gefangen, hatte aber keinen Handler — Klick öffnet jetzt den Bildbetrachter.
+
+### Tests
+
+- `scripts/ui-smoke.py`: eigener Klick-Test für die Bilder-Maske (Listener gebunden, Filter-Chip wirkt, Download-Button ruft `api().downloadModel` auf, 18+-Chip öffnet Bestätigungsdialog) + `window.api.images`-Mock. 67/67.
+
 ## [2.0.10] - 2026-12-02
 
 ### Fixed

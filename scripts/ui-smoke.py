@@ -21,7 +21,40 @@ window.__srvInfo = { ips: [], restartRequired: false, endpoints: [
   { path: '/v1/chat/completions', method: 'POST' }, { path: '/v1/completions', method: 'POST' },
   { path: '/v1/models', method: 'GET' }, { path: '/health', method: 'GET' }] };
 window.__settingsCalls = [];
+window.__imgDl = [];
+window.__imgSettings = [];
 window.api = {
+  images: {
+    catalog: async () => ({ models: [
+      { id: 'sd-std', name: 'SD Standard', family: 'SDXL', engine: 'Diffusers', content: 'standard', sizeGB: 6.5,
+        workflows: [{ id: 'w1', steps: 20, width: 1024, height: 1024, cfg: 7, sampler: 'euler', scheduler: 'normal' }],
+        fit: { diskOk: true, canRun: true, detailKey: 'img.fit.ok', vars: {} } },
+      { id: 'sd-nsfw', name: 'SD Uncensored', family: 'SDXL', engine: 'Diffusers', content: 'uncensored', sizeGB: 6.5,
+        workflows: [{ id: 'w1', steps: 20, width: 1024, height: 1024, cfg: 7, sampler: 'euler', scheduler: 'normal' }],
+        fit: { diskOk: true, canRun: true, detailKey: 'img.fit.ok', vars: {} } },
+    ], engines: [], settings: { adultConfirmed: false } }),
+    status: async () => ({ engine: {}, comfy: {}, job: null, available: true }),
+    gallery: async () => ({ images: [], version: 1 }),
+    thumb: async () => '',
+    full: async () => '',
+    saveSettings: async (p) => { window.__imgSettings.push(p); return {}; },
+    downloadModel: async (id) => { window.__imgDl.push(id); return {}; },
+    installEngine: async () => ({}),
+    removeEngine: async () => ({}),
+    deleteModel: async () => ({}),
+    load: async () => ({}),
+    unload: async () => ({}),
+    generate: async () => ({ jobId: 'j1' }),
+    job: async () => ({}),
+    cancelJob: async () => ({}),
+    cancelDownload: async () => ({}),
+    deleteImage: async () => ({}),
+    revealImage: async () => ({}),
+    checkComfy: async () => ({ online: false }),
+    comfyCheckpoints: async () => [],
+    startComfy: async () => ({}),
+    openDir: async () => ({}),
+  },
   info: async () => ({ version: '1.0.0', name: 'ModelHarbor' }),
   settings: {
     get: async () => ({ modelsDir: '/tmp/models', ctx: 8192, gpuLayers: 999, lastPreset: 'balanced', onboardingDone: false, language: 'de' }),
@@ -982,6 +1015,50 @@ with sync_playwright() as p:
         check(f"Layout: Seite '{view}' scrollt bei 1024x480 (Ueberlauf {needs}px)",
               needs <= 2 or after["top"] > m["top"] or after["inner"],
               json.dumps({"vorher": m, "nachher": after}))
+
+    # Feature: Bilder-Tab — genau die Buttons, die in 2.0.9/2.0.10 tot waren.
+    # Regression: bind() wurde nie aufgerufen (#img-body stand bereits im index.html),
+    # deshalb reagierten weder Filter-Chips noch Download-Buttons.
+    page.evaluate("() => { window.__imgDl = []; window.__imgSettings = []; }")
+    page.click('.nav-item[data-view="images"]')
+    page.wait_for_timeout(1300)
+    img = page.evaluate("""async () => {
+      const out = {};
+      out.viewActive = document.querySelector('#view-images').classList.contains('is-active');
+      out.chips = [...document.querySelectorAll('#img-filters .chip')].map(c => c.dataset.filter);
+      out.dlButtons = document.querySelectorAll('[data-model-download]').length;
+
+      // 1. Filter-Chip: Klick muss is-active umschalten (beweist gebundene Listener)
+      const std = document.querySelector('[data-filter="standard"]');
+      if (std) std.click();
+      await new Promise(r => setTimeout(r, 350));
+      // renderFilters() baut die Chips neu -> Referenz neu abfragen statt das alte Element pruefen
+      out.stdActiveAfterClick = !!document.querySelector('[data-filter="standard"].is-active');
+
+      // 2. Download-Button: Klick muss api().downloadModel aufrufen
+      const dl = document.querySelector('[data-model-download]');
+      out.dlId = dl ? dl.dataset.modelDownload : null;
+      if (dl) dl.click();
+      await new Promise(r => setTimeout(r, 500));
+      out.dlCalls = [...window.__imgDl];
+
+      // 3. 18+-Filter ohne Bestaetigung: muss den Bestaetigungsdialog oeffnen
+      const unc = document.querySelector('[data-filter="uncensored"]');
+      if (unc) unc.click();
+      await new Promise(r => setTimeout(r, 500));
+      out.confirmOpen = !!document.querySelector('#confirm-dialog[open]');
+      const cancel = document.querySelector('#confirm-cancel');
+      if (cancel) cancel.click();
+      await new Promise(r => setTimeout(r, 300));
+      return out;
+    }""")
+    check("Bilder: Filter-Chips gerendert (all/standard/uncensored)",
+          img["chips"] == ["all", "standard", "uncensored"], json.dumps(img["chips"]))
+    check("Bilder: Modellkarten haben Download-Buttons", img["dlButtons"] >= 1, f'dlButtons={img["dlButtons"]}')
+    check("Bilder: Filter-Chip-Klick wirkt (Listener gebunden)", img["stdActiveAfterClick"], json.dumps(img))
+    check("Bilder: Download-Button ruft api().downloadModel auf",
+          img["dlCalls"] == [img["dlId"]] and img["dlId"], json.dumps(img["dlCalls"]))
+    check("Bilder: 18+-Chip oeffnet Bestaetigungsdialog", img["confirmOpen"], json.dumps(img))
 
     browser.close()
 

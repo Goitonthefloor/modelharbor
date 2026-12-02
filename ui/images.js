@@ -34,6 +34,7 @@
   const state = {
     catalog: null,
     status: null,
+    bound: false,
     filter: 'all',
     engineFilter: 'all',
     search: '',
@@ -792,7 +793,7 @@
     }
     if (target.dataset.modelLoad) {
       try {
-        await api().loadModel(target.dataset.modelLoad);
+        await api().load(target.dataset.modelLoad);
         state.loaded = null;
         await refreshAll();
         toast(t('img.prompt.loading'));
@@ -838,6 +839,7 @@
         if (!ok) return;
         try {
           await api().saveSettings({ adultConfirmed: true });
+          if (!state.catalog.settings) state.catalog.settings = {};
           state.catalog.settings.adultConfirmed = true;
         } catch (error) { toast(errText(error), 'error'); return; }
       }
@@ -851,6 +853,7 @@
       if (!ok) return;
       try {
         await api().saveSettings({ adultConfirmed: true });
+        if (!state.catalog.settings) state.catalog.settings = {};
         state.catalog.settings.adultConfirmed = true;
       } catch (error) { toast(errText(error), 'error'); return; }
       renderFilters();
@@ -889,6 +892,7 @@
       } catch (error) { toast(errText(error), 'error'); }
       return;
     }
+    if (target.dataset.galleryItem) { await openImage(target.dataset.galleryItem); return; }
     if (target.dataset.openImage) { await openImage(target.dataset.openImage); return; }
     if (target.dataset.revealImage) {
       try { await api().revealImage(target.dataset.revealImage); } catch (error) { toast(errText(error), 'error'); }
@@ -1009,10 +1013,12 @@
           </div>
         </header>
         <div id="img-body">${shell()}</div>`;
-      bind();
     } else if (!state.catalog) {
       $('#img-body').innerHTML = shell();
     }
+    // #img-body steht bereits im index.html — der frühere `if (!body)`-Zweig lief
+    // deshalb nie und bind() wurde nie aufgerufen (keine Listener: nichts klickbar).
+    if (!state.bound) { bind(); state.bound = true; }
     refreshAll();
   }
 
