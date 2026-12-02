@@ -76,6 +76,7 @@ function rerenderAll() {
   else if (state.activeTab === 'search') renderSearchResults();
   else renderCatalog();
   renderMessages();
+  if (state.view === 'images' && window.IMAGES) window.IMAGES.render();
 }
 
 // Stellt die Chat-Historie in der aktiven Sprache wieder her
@@ -474,6 +475,7 @@ function setView(view) {
   $$('.nav-item').forEach((b) => b.classList.toggle('is-active', b.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('is-active', v.id === `view-${view}`));
   if (view === 'models') refreshModelsView();
+  if (view === 'images' && window.IMAGES) window.IMAGES.render();
   if (view === 'server') refreshServerView();
   if (view === 'bench') refreshBenchView();
   if (view === 'agent') renderAgentView();
@@ -1445,6 +1447,26 @@ function updateServerAccessUi() {
   if (stop) stop.disabled = !state.server.running || !!state.server.starting;
 }
 
+function renderServerTokens() {
+  const tokenDisplay = $('#server-token-counter');
+  if (!tokenDisplay) return;
+  
+  if (state.server.processing && state.server.tokensProcessed !== undefined) {
+    const total = state.server.totalTokens || 1;
+    const percent = Math.round((state.server.tokensProcessed / total) * 100);
+    tokenDisplay.innerHTML = `
+      <div class="token-counter">
+        <span class="token-count">${state.server.tokensProcessed.toLocaleString()} / ${total.toLocaleString()}</span>
+        <span class="token-percent">${percent}%</span>
+      </div>
+    `;
+  } else if (state.server.processing) {
+    tokenDisplay.innerHTML = `<span class="token-count">Verarbeite...</span>`;
+  } else {
+    tokenDisplay.innerHTML = '';
+  }
+}
+
 function renderServerAgents() {
   const box = $('#srv-agents');
   if (!box) return;
@@ -1544,21 +1566,23 @@ function renderServer() {
           placeholder="0" aria-label="${esc(t('server.ctx'))}" title="${esc(t('server.ctxHint'))}">
         <button class="btn btn-primary" id="srv-start" data-act="srv-start">${esc(t('server.start'))}</button>
         <button class="btn btn-danger-ghost" id="srv-stop" data-act="srv-stop">${esc(t('server.stop'))}</button>
-      </div>` : `<p class="srv-note">${esc(t('server.noModels'))}</p>`}
+      </div>` : `<p class="srv-note">${esc(t('server.noModels'))}</p>`}`
       ${models.length ? `
-      <div class="settings-row">
-        <div class="settings-label"><strong>${esc(t('server.backend'))}</strong><span>${esc(isOnnxModel ? t('server.backendOnnxHint') : t('server.backendHint'))}</span></div>
-        <select id="srv-backend" class="srv-select srv-backend" aria-label="${esc(t('server.backend'))}"${isOnnxModel || !llamaBackends.length ? ' disabled' : ''}>
-          ${isOnnxModel ? `<option>${esc(t('server.backendOnnx'))}</option>` : backendOptions}
-        </select>
-      </div>` : ''}
-      ${state.server.running && state.server.backend ? `<p class="srv-hint">${esc(t('server.backendRunning'))}: ${runningBackendBadge(state.server.backend)}</p>` : ''}
-      <p class="srv-hint">${esc(t('server.chatUsesSame'))}</p>
+      <div class="ram-indicator" id="ram-indicator"></div>` : ''}`
+    </div>
+
+    <div class="card srv-card">
+      <div class="card-title">${esc(t('server.logs'))}</div>
+      <pre class="srv-log" id="srv-log"></pre>
+    </div>
+
+    <div class="card srv-card">
+      <div class="card-title">${esc(t('server.tokenCounter'))}</div>
+      <div id="server-token-counter"></div>
     </div>
 
     <div class="card srv-card">
       <div class="card-title">${esc(t('server.access'))}</div>
-      <div class="settings-row">
         <div class="settings-label"><strong>${esc(t('server.port'))}</strong><span>${esc(t('server.portHint'))}</span></div>
         <input type="number" class="num-input" id="srv-port" min="1024" max="65535" step="1" value="${esc(cfg.port)}">
       </div>
@@ -1639,6 +1663,34 @@ function renderServer() {
   renderServerAgents();
   renderServerLogs();
   updateServerAccessUi();
+}
+
+function updateRamIndicator() {
+  const indicator = $('#ram-indicator');
+  if (!indicator) return;
+  
+  const hw = state.hw || {};
+  const totalMemGB = hw.totalMemGB || 0;
+  const memUsedMB = hw.memUsedMB || 0;
+  const memTotalMB = totalMemGB * 1024;
+  
+  if (totalMemGB > 0 && memTotalMB > 0) {
+    const usedPercent = Math.round((memUsedMB / memTotalMB) * 100);
+    const barWidth = Math.min(usedPercent, 100);
+    
+    let colorClass = 'ram-ok';
+    if (usedPercent > 70) colorClass = 'ram-warn';
+    if (usedPercent > 90) colorClass = 'ram-crit';
+    
+    indicator.innerHTML = `
+      <div class="ram-bar-container">
+        <div class="ram-bar ${colorClass}" style="width: ${barWidth}%"></div>
+      </div>
+      <span class="ram-text">${usedPercent}% (${Math.round(memUsedMB)} MB / ${totalMemGB} GB)</span>
+    `;
+  } else {
+    indicator.innerHTML = '';
+  }
 }
 
 async function refreshServerView() {
