@@ -20,6 +20,7 @@ const ID = 'mh-20260101-120000-abc123';
 const ID2 = 'mh-20260102-090000-xyz789';
 
 const GPU12 = { gpus: [{ name: 'RTX 4070', vendor: 'NVIDIA', vramGB: 12 }], totalMemGB: 32 };
+const GPU24 = { gpus: [{ name: 'RTX 4090', vendor: 'NVIDIA', vramGB: 24 }], totalMemGB: 64 };
 const NO_GPU = { gpus: [], totalMemGB: 8 };
 
 function tmpDir(t) {
@@ -32,9 +33,9 @@ test('Bilder: Katalog enthaelt die erwarteten Modelle und Engines', () => {
   const ids = logic.MODELS.map((m) => m.id);
   assert.deepEqual(ids, [
     'z-image-turbo', 'qwen-image-2.1', 'flux1-schnell', 'sdxl-turbo', 'sd-1.5',
-    'minimax-h3-ncnn', 'pony-v6-xl', 'z-image-nsfw', 'qwen-image-uncensored',
+    'minimax-h3-ncnn', 'tela-fl2va', 'pony-v6-xl', 'z-image-nsfw', 'qwen-image-uncensored',
   ]);
-  assert.deepEqual(logic.ENGINES.map((e) => e.id), ['sd-cpp', 'ncnn-h3', 'comfyui']);
+  assert.deepEqual(logic.ENGINES.map((e) => e.id), ['sd-cpp', 'ncnn-h3', 'tela', 'comfyui']);
   for (const model of logic.MODELS) {
     assert.ok(logic.engine(model.engine), `Engine fehlt: ${model.engine}`);
     assert.ok(model.components.length > 0, `Komponenten fehlen: ${model.id}`);
@@ -56,7 +57,7 @@ test('Bilder: alle Katalogtexte sind uebersetzt', () => {
       if (key) keys.add(key);
     }
   }
-  for (const verdict of ['gpu', 'hybrid', 'ram', 'tooBig']) {
+  for (const verdict of ['gpu', 'hybrid', 'ram', 'too-big', 'tooBig']) {
     keys.add(`img.fit.${verdict}`);
     keys.add(`img.fit.${verdict}Detail`);
   }
@@ -110,7 +111,8 @@ test('Bilder: Workflows liefern gueltige Schritte und folgen dem Modell', () => 
     for (const flow of flows) {
       assert.ok(flow.steps >= model.steps.min && flow.steps <= model.steps.max, `${model.id}/${flow.id}`);
       assert.ok(flow.width >= 256 && flow.height >= 256);
-      assert.ok(flows.some((w) => w.id === logic.recommendedWorkflow(model.id, GPU12)));
+      const hw = model.engine === 'tela' ? GPU24 : GPU12;
+      assert.ok(flows.some((w) => w.id === logic.recommendedWorkflow(model.id, hw)));
     }
   }
 });
@@ -214,4 +216,25 @@ test('Bilder: Service lehnt ungueltige ComfyUI-URLs ab', async (t) => {
   });
   await assert.rejects(() => service.checkComfy('ftp://example.com'), /URL/i);
   service.stop();
+});
+
+test('Tela: Frames/Audio in den Parametern, nur fuer Video-Modelle', (t) => {
+  const tela = logic.normalizeParams('tela-fl2va', { frames: 41, audio: 'none', width: 1200, height: 704, cfg: 2 });
+  assert.equal(tela.frames, 41);
+  assert.equal(tela.audio, 'none');
+  assert.equal(tela.batch, 1);
+  assert.equal(tela.width % 64, 0);
+  const defaultFrames = logic.normalizeParams('tela-fl2va', {});
+  assert.equal(defaultFrames.frames, 73);
+  assert.equal(defaultFrames.audio, 'generate');
+  const clamped = logic.normalizeParams('tela-fl2va', { frames: 9999 });
+  assert.equal(clamped.frames, 362);
+  const other = logic.normalizeParams('z-image-turbo', { frames: 41, audio: 'none' });
+  assert.equal(other.frames, undefined);
+  assert.equal(other.audio, undefined);
+  const args = logic.telaArgs('tela-fl2va', tmpDir(t), defaultFrames, '/tmp/out.mp4');
+  const frameIdx = args.indexOf('--frames');
+  assert.ok(frameIdx >= 0 && args[frameIdx + 1] === '73');
+  const audioIdx = args.indexOf('--audio');
+  assert.ok(audioIdx >= 0 && args[audioIdx + 1] === 'generate');
 });

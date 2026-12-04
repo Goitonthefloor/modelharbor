@@ -101,6 +101,38 @@ const NCNN = {
   roughModes: ['0', '1', '2', '3'],
 };
 
+const TELA = {
+  id: 'tela',
+  name: 'MiniMax H3 (tela)',
+  kind: 'cli',
+  runtimeKey: 'img.runtime.tela',
+  repo: 'sfumato-ai/tela',
+  releaseApi: 'https://api.github.com/repos/sfumato-ai/tela/releases/latest',
+  approxMB: 620,
+  binaryNames: ['tela'],
+  asset: {
+    linux: {
+      x64: /^tela-linux-x86_64\.tar\.gz$/i,
+    },
+    win32: {
+      x64: /^tela-windows-x86_64\.zip$/i,
+    },
+  },
+  supports: {
+    negative: true, cfg: true, steps: true, sampler: false, scheduler: false,
+    seed: true, width: true, height: true, batch: false, n: false,
+    img2img: false, loras: false,
+  },
+  samplers: [],
+  schedulers: [],
+  noteKey: 'img.engine.tela.note',
+  descKey: 'img.engine.tela.desc',
+  useKey: 'img.engine.tela.use',
+  whyKey: 'img.why.tela',
+  stepDefault: 25,
+  sizeMultiple: 64,
+};
+
 const COMFYUI = {
   id: 'comfyui',
   name: 'ComfyUI',
@@ -125,7 +157,7 @@ const COMFYUI = {
   whyKey: 'img.why.comfyRemote',
 };
 
-const ENGINES = [SDCPP, NCNN, COMFYUI];
+const ENGINES = [SDCPP, NCNN, TELA, COMFYUI];
 const ENGINE_IDS = ENGINES.map((entry) => entry.id);
 
 module.exports = { CONTENT, ENGINES, ENGINE_IDS };

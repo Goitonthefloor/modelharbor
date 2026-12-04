@@ -6,3 +6,6 @@ dist/
 Thumbs.db
 
 __pycache__/
+
+# local tooling state (not app code)
+.hermes/

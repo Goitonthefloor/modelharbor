@@ -219,7 +219,8 @@ function normalizeParams(modelId, raw = {}) {
   const scheduler = supports.scheduler && (parent.schedulers || []).includes(String(source.scheduler))
     ? String(source.scheduler)
     : entry.scheduler;
-  return {
+  const telaVideo = entry.engine === 'tela' && !!entry.video;
+  const params = {
     steps,
     cfg,
     sampler,
@@ -230,6 +231,11 @@ function normalizeParams(modelId, raw = {}) {
     batch: supports.batch ? Math.round(clampNumber(source.batch, 1, 4, 1)) : 1,
     negative: supports.negative ? String(source.negative == null ? entry.negative : source.negative) : '',
   };
+  if (telaVideo) {
+    params.frames = Math.round(clampNumber(source.frames, 17, 362, entry.framesDef || 73));
+    params.audio = source.audio === 'none' ? 'none' : 'generate';
+  }
+  return params;
 }
 
 function assetPattern(engineId, platform = process.platform, arch = process.arch) {
@@ -263,6 +269,13 @@ function componentFileName(component) {
   return tail || 'model.bin';
 }
 
+function componentDest(component) {
+  if (!component) return 'model.bin';
+  if (component.dest) return component.dest;
+  if (component.prefix) return path.basename(component.base || component.path || 'model.bin');
+  return path.basename(component.base || component.path || 'model.bin');
+}
+
 function componentPaths(modelId, dir) {
   const entry = model(modelId);
   const out = {};
@@ -271,7 +284,7 @@ function componentPaths(modelId, dir) {
     const role = component.role || 'file';
     out[role] = component.prefix
       ? path.join(dir, 'h3image')
-      : path.join(dir, componentFileName(component));
+      : path.join(dir, component.dest || path.basename(component.base || component.path || 'model.bin'));
   }
   return out;
 }
@@ -309,6 +322,30 @@ function ncnnArgs(modelId, modelDir, params, outputPath) {
   if (params.vramBudget != null) args.push('--vram-budget', String(params.vramBudget));
   if (params.roughMode != null) args.push('--rough-mode', String(params.roughMode));
   if (params.gpuId != null) args.push('-g', String(params.gpuId));
+  return args;
+}
+
+function telaArgs(modelId, modelDir, params, outputPath) {
+  const entry = model(modelId);
+  if (!entry) throw new Error('Unbekanntes Bildmodell: ' + modelId);
+  const paths = componentPaths(modelId, modelDir);
+  if (!paths.diffusion) throw new Error('Modellpfad fehlt: ' + modelId);
+  const args = [
+    'render',
+    '--models', modelDir,
+    '--checkpoint', paths.diffusion,
+    '--quant', 'dit=w4a8',
+    '--quant', 'vae-video-dec=int8',
+    '--lora', 'none',
+    '--prompt', String(params.prompt || ''),
+    '--size', String(params.width) + 'x' + String(params.height),
+    '--frames', String(params.frames || 73),
+    '--seed', String(params.seed),
+    '--audio', params.audio === 'none' ? 'none' : 'generate',
+    '--preview', 'off',
+    '-o', outputPath,
+  ];
+  if (params.negative && Number(params.cfg) > 1) args.push('--prompt-neg', String(params.negative));
   return args;
 }
 
@@ -430,9 +467,11 @@ module.exports = {
   assetPattern,
   pickEngineAsset,
   componentFileName,
+  componentDest,
   componentPaths,
   sdServerModelArgs,
   ncnnArgs,
+  telaArgs,
   sdApiBody,
   comfySampler,
   comfyScheduler,

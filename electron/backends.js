@@ -448,6 +448,27 @@ async function availableBackends(hw, release, prismRelease = null) {
  * selbst (yauzl decompress:false), weil yauzl bei lügenden Größenangaben
  * endlos stallt statt einen Fehler zu liefern.
  */
+async function extractArchiveSafe(archive, destDir) {
+  const lower = String(archive || '').toLowerCase();
+  if (lower.endsWith('.zip')) return extractZipSafe(archive, destDir);
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar')) {
+    await assertTarBudget(archive);
+    await tar.x({
+      file: archive,
+      cwd: destDir,
+      preservePaths: false,
+      filter: (entry) => {
+        const raw = String(entry.path || '');
+        if (path.isAbsolute(raw)) return false;
+        const normalized = path.normalize(raw);
+        return normalized !== '..' && !normalized.startsWith('..' + path.sep);
+      },
+    });
+    return destDir;
+  }
+  throw new Error('Unterstütztes Archiv erwartet: ' + path.basename(archive));
+}
+
 async function extractZipSafe(zipPath, targetDir, opts = {}) {
   const maxTotalBytes = opts.maxTotalBytes || ARCHIVE_MAX_TOTAL_BYTES;
   const maxEntries = opts.maxEntries || ARCHIVE_MAX_ENTRIES;
@@ -911,6 +932,7 @@ module.exports = {
   pickForModel: modelBackend.pick,
   getJson,
   downloadToFile,
+  extractArchiveSafe,
   extractZipSafe,
   assertTarBudget,
   ARCHIVE_MAX_TOTAL_BYTES,

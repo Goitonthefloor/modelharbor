@@ -36,6 +36,7 @@
     status: null,
     bound: false,
     filter: 'all',
+    mode: 'images',
     engineFilter: 'all',
     search: '',
     prompt: '',
@@ -89,7 +90,24 @@
     return `
       <div class="img-wrap">
         <p class="img-hint" id="img-hw"></p>
-        <section class="img-sec">
+        <div class="img-modes" id="img-modes" role="tablist" aria-label="${esc(t('img.mode.aria'))}">
+          <button type="button" role="tab" aria-selected="${state.mode !== 'tela'}" class="img-mode${state.mode !== 'tela' ? ' is-active' : ''}" data-image-mode="images">
+            <span class="img-mode-icon" aria-hidden="true">▦</span>
+            <span class="img-mode-text">
+              <strong>${esc(t('img.mode.images'))}</strong>
+              <small>${esc(t('img.mode.imagesSub'))}</small>
+            </span>
+          </button>
+          <button type="button" role="tab" aria-selected="${state.mode === 'tela'}" class="img-mode${state.mode === 'tela' ? ' is-active' : ''}" data-image-mode="tela">
+            <span class="img-mode-icon" aria-hidden="true">▶</span>
+            <span class="img-mode-text">
+              <strong>${esc(t('img.mode.tela'))}</strong>
+              <small>${esc(t('img.mode.telaSub'))}</small>
+            </span>
+          </button>
+        </div>
+        <p class="img-mode-note" id="img-mode-note"></p>
+        <section class="img-sec" id="img-engines-sec">
           <div class="img-sec-head">
             <h2>${esc(t('img.engine.title'))}</h2>
             <p class="muted">${esc(t('img.engine.hint'))}</p>
@@ -97,10 +115,17 @@
           <div class="list" id="img-engines"></div>
           <div id="img-dl"></div>
         </section>
+        <section class="img-sec" id="img-tela-sec" ${state.mode === 'tela' ? '' : 'hidden'}>
+          <div class="img-sec-head">
+            <h2>${esc(t('img.tela.title'))}</h2>
+            <p class="muted">${esc(t('img.tela.hint'))}</p>
+          </div>
+          <div id="img-tela-body"></div>
+        </section>
         <section class="img-sec">
           <div class="img-sec-head">
-            <h2>${esc(t('img.models.title'))}</h2>
-            <p class="muted">${esc(t('img.models.hint'))}</p>
+            <h2 id="img-models-title">${esc(t('img.models.title'))}</h2>
+            <p class="muted" id="img-models-hint">${esc(t('img.models.hint'))}</p>
           </div>
           <div class="img-filters" id="img-filters"></div>
           <div class="grid" id="img-models"></div>
@@ -265,8 +290,10 @@
 
   function visibleModels() {
     const adult = !!(state.catalog && state.catalog.settings && state.catalog.settings.adultConfirmed);
-    const q = state.search.trim().toLowerCase();
-    return (state.catalog.models || []).filter((model) => {
+    const q = String(state.search || '').trim().toLowerCase();
+    const models = (state.catalog && state.catalog.models) || [];
+    return models.filter((model) => {
+      if (state.mode === 'tela' && model.engine !== 'tela') return false;
       if (model.content === 'uncensored' && !adult) return false;
       if (state.filter !== 'all' && model.content !== state.filter) return false;
       if (state.engineFilter !== 'all' && model.engine !== state.engineFilter) return false;
@@ -363,6 +390,87 @@
         </div>`).join('')}`;
   }
 
+  /* -------------------------------- Modus -------------------------------- */
+
+  function applyMode() {
+    const isTela = state.mode === 'tela';
+    const enginesSec = $('#img-engines-sec');
+    if (enginesSec) enginesSec.hidden = isTela;
+    const telaSec = $('#img-tela-sec');
+    if (telaSec) telaSec.hidden = !isTela;
+    const title = $('#img-models-title');
+    if (title) title.textContent = t(isTela ? 'img.models.telaTitle' : 'img.models.title');
+    const hint = $('#img-models-hint');
+    if (hint) hint.textContent = t(isTela ? 'img.models.telaHint' : 'img.models.hint');
+    const note = $('#img-mode-note');
+    if (note) note.textContent = t(isTela ? 'img.mode.telaNote' : 'img.mode.imagesNote');
+    $$('#img-modes .img-mode').forEach((btn) => {
+      const active = btn.dataset.imageMode === state.mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    renderModels();
+    renderTelaStatus();
+    renderPrompt();
+  }
+
+  function renderTelaStatus() {
+    const wrap = $('#img-tela-body');
+    if (!wrap) return;
+    const engines = (state.catalog && state.catalog.engines) || [];
+    const models = (state.catalog && state.catalog.models) || [];
+    const engineEntry = engines.find((entry) => entry.id === 'tela');
+    const modelEntry = models.find((entry) => entry.id === 'tela-fl2va');
+    const st = state.status || {};
+    const dl = st.download || {};
+    const engineBusy = dl.kind === 'engine' && dl.engineId === 'tela';
+    const modelBusy = dl.kind === 'model' && dl.modelId === 'tela-fl2va';
+    const engineInstalled = !!(engineEntry && engineEntry.installed);
+    const modelInstalled = !!(modelEntry && modelEntry.installed);
+    const loaded = !!(st.engine && st.engine.engineId === 'tela' && st.engine.modelId === 'tela-fl2va');
+    const fit = modelEntry && modelEntry.fit ? modelEntry.fit : null;
+    const fitText = fit ? t(fit.detailKey, fit.vars, '') : '';
+
+    const engineActions = engineInstalled
+      ? `<span class="badge badge-neutral">${esc(t('img.engine.installed'))}</span>`
+      : `<button class="btn btn-primary btn-sm" data-engine-install="tela" ${engineBusy ? 'disabled' : ''}>
+           ${esc(engineBusy ? t('img.engine.installing') : t('img.engine.install'))}
+         </button>`;
+
+    let modelActions;
+    if (modelInstalled) {
+      modelActions = loaded
+        ? `<span class="badge badge-gpu">${esc(t('img.tela.loaded'))}</span>`
+        : `<button class="btn btn-primary btn-sm" data-tela-load="tela-fl2va">${esc(t('img.prompt.load'))}</button>`;
+    } else if (fit && !fit.canRun) {
+      modelActions = `<button class="btn btn-ghost btn-sm" disabled title="${esc(fitText)}">${esc(t('img.badge.experimental'))}</button>`;
+    } else {
+      modelActions = `<button class="btn btn-primary btn-sm" data-model-download="tela-fl2va" ${modelBusy ? 'disabled' : ''}>
+          ${esc(modelBusy ? t('img.engine.installing') : t('img.engine.install'))}
+        </button>`;
+    }
+
+    wrap.innerHTML = `
+      <div class="img-tela-card">
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">${esc(t('img.tela.engine'))}</div>
+            <div class="row-sub">${esc(engineInstalled ? t('img.tela.engineReady') : t('img.tela.engineMissing'))}</div>
+          </div>
+          <div class="row-actions">${engineActions}</div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">${esc(modelEntry ? modelEntry.name : '')}</div>
+            <div class="row-sub">${esc(modelInstalled ? t('img.tela.modelReady') : t('img.tela.modelMissing'))}</div>
+            ${fitText ? `<div class="row-sub">${esc(fitText)}</div>` : ''}
+          </div>
+          <div class="row-actions">${modelActions}</div>
+        </div>
+        ${fit && !fit.canRun ? `<p class="img-error">${esc(t('img.tela.hardware'))}</p>` : ''}
+      </div>`;
+  }
+
   /* -------------------------------- Prompt -------------------------------- */
 
   function renderPrompt() {
@@ -375,12 +483,14 @@
     const errorLine = engine.state === 'error' && engine.error
       ? `<p class="img-error">${esc(t('img.error.load', { message: engine.error }))}</p>` : '';
 
-    if (!model) {
+    const telaMode = state.mode === 'tela';
+    const mismatch = telaMode && model && model.engine !== 'tela';
+    if (!model || mismatch) {
       wrap.innerHTML = `
         ${loading ? `<p class="muted">${esc(t('img.prompt.loading'))}</p>` : ''}
         ${errorLine}
         <div class="img-locked">
-          <p>${esc(t('img.prompt.needModelHint'))}</p>
+          <p>${esc(t(mismatch ? 'img.prompt.telaModeHint' : 'img.prompt.needModelHint'))}</p>
         </div>
         ${renderJob()}`;
       return;
@@ -391,6 +501,7 @@
     const params = { ...(current || {}), ...state.params };
     const fixedSteps = model.steps && model.steps.min === model.steps.max;
     const isComfy = !!model.isComfy;
+    const isTela = model.engine === 'tela';
     wrap.innerHTML = `
       ${errorLine}
       <div class="img-loaded">
@@ -428,31 +539,45 @@
           <span>${esc(t('img.prompt.cfg'))}</span>
           <input class="input" id="img-cfg" type="number" step="0.1" min="0" max="30" value="${esc(params.cfg != null ? params.cfg : 7)}">
         </label>
-        <label class="img-field">
-          <span>${esc(t('img.prompt.sampler'))}</span>
-          <input class="input" id="img-sampler" type="text" value="${esc(params.sampler || 'euler')}">
-        </label>
-        <label class="img-field">
-          <span>${esc(t('img.prompt.scheduler'))}</span>
-          <input class="input" id="img-scheduler" type="text" value="${esc(params.scheduler || 'normal')}">
-        </label>
-        <label class="img-field img-num">
-          <span>${esc(t('img.prompt.width'))}</span>
-          <input class="input" id="img-w" type="number" min="256" max="2048" step="64" value="${esc(params.width || 1024)}">
-        </label>
-        <label class="img-field img-num">
-          <span>${esc(t('img.prompt.height'))}</span>
-          <input class="input" id="img-h" type="number" min="256" max="2048" step="64" value="${esc(params.height || 1024)}">
-        </label>
-        <label class="img-field img-num">
-          <span>${esc(t('img.prompt.seed'))}</span>
-          <input class="input" id="img-seed" type="number" min="-1" value="${esc(params.seed != null ? params.seed : -1)}" title="${esc(t('img.prompt.seedHint'))}">
-        </label>
-        <label class="img-field img-num">
-          <span>${esc(t('img.prompt.batch'))}</span>
-          <input class="input" id="img-batch" type="number" min="1" max="4" value="${esc(params.batch || 1)}">
-        </label>
-        ${isComfy ? '' : `
+        ${isTela ? `
+                <label class="img-field img-num">
+                  <span>${esc(t('img.prompt.frames'))}</span>
+                  <input class="input" id="img-frames" type="number" min="17" max="362" step="1" value="${esc(params.frames || 73)}">
+                </label>
+                <label class="img-field">
+                  <span>${esc(t('img.prompt.audio'))}</span>
+                  <select class="select" id="img-audio">
+                    <option value="generate"${params.audio !== 'none' ? ' selected' : ''}>${esc(t('img.prompt.audioGenerate'))}</option>
+                    <option value="none"${params.audio === 'none' ? ' selected' : ''}>${esc(t('img.prompt.audioNone'))}</option>
+                  </select>
+                </label>` : ''}
+                ${isTela ? '' : `
+                <label class="img-field">
+                  <span>${esc(t('img.prompt.sampler'))}</span>
+                  <input class="input" id="img-sampler" type="text" value="${esc(params.sampler || 'euler')}">
+                </label>
+                <label class="img-field">
+                  <span>${esc(t('img.prompt.scheduler'))}</span>
+                  <input class="input" id="img-scheduler" type="text" value="${esc(params.scheduler || 'normal')}">
+                </label>`}
+                <label class="img-field img-num">
+                  <span>${esc(t('img.prompt.width'))}</span>
+                  <input class="input" id="img-w" type="number" min="256" max="2048" step="64" value="${esc(params.width || 1024)}">
+                </label>
+                <label class="img-field img-num">
+                  <span>${esc(t('img.prompt.height'))}</span>
+                  <input class="input" id="img-h" type="number" min="256" max="2048" step="64" value="${esc(params.height || 1024)}">
+                </label>
+                <label class="img-field img-num">
+                  <span>${esc(t('img.prompt.seed'))}</span>
+                  <input class="input" id="img-seed" type="number" min="-1" value="${esc(params.seed != null ? params.seed : -1)}" title="${esc(t('img.prompt.seedHint'))}">
+                </label>
+                ${isTela ? '' : `
+                <label class="img-field img-num">
+                  <span>${esc(t('img.prompt.batch'))}</span>
+                  <input class="input" id="img-batch" type="number" min="1" max="4" value="${esc(params.batch || 1)}">
+                </label>`}
+                ${isComfy ? '' : `
           <label class="img-field img-num">
             <span>${esc(t('img.prompt.ramBudget'))}</span>
             <input class="input" id="img-ram" type="number" min="0" step="256" value="${esc(state.params.ramBudget || '')}">
@@ -467,6 +592,7 @@
         <button class="btn btn-primary" id="img-generate">${esc(t('img.prompt.generate'))}</button>
         <span class="muted" id="img-idle-hint">${esc(t('img.prompt.readyHint'))}</span>
       </div>
+      ${isTela ? `<p class="muted">${esc(t('img.prompt.videoHint'))}</p>` : ''}
       ${renderJob()}`;
 
     restoreFocus();
@@ -514,12 +640,28 @@
     };
     const text = (sel, fallback) => ($(sel) ? String($(sel).value).trim() : fallback);
     const model = loadedEntry();
-    if (!model || model.isComfy) {
+    if (!model || model.isComfy || model.engine === 'tela') {
+      const isTela = model && model.engine === 'tela';
+      if (isTela) {
+        return {
+          steps: num('#img-steps', 25),
+          cfg: num('#img-cfg', 1),
+          width: num('#img-w', 1280),
+          height: num('#img-h', 704),
+          seed: num('#img-seed', -1),
+          frames: num('#img-frames', 73),
+          audio: text('#img-audio', 'generate'),
+        };
+      }
       return {
-        steps: num('#img-steps', 20), cfg: num('#img-cfg', 7),
-        width: num('#img-w', 1024), height: num('#img-h', 1024),
-        seed: num('#img-seed', -1), batch: num('#img-batch', 1),
-        sampler: text('#img-sampler', 'euler'), scheduler: text('#img-scheduler', 'normal'),
+        steps: num('#img-steps', 20),
+        cfg: num('#img-cfg', 7),
+        width: num('#img-w', 1024),
+        height: num('#img-h', 1024),
+        seed: num('#img-seed', -1),
+        batch: num('#img-batch', 1),
+        sampler: text('#img-sampler', 'euler'),
+        scheduler: text('#img-scheduler', 'normal'),
       };
     }
     return {
@@ -577,19 +719,33 @@
       wrap.innerHTML = `<p class="muted">${esc(t('img.gallery.empty'))}</p>`;
       return;
     }
-    wrap.innerHTML = state.gallery.map((image) => `
+    wrap.innerHTML = state.gallery.map((image) => {
+      const isVideo = image.ext === '.mp4' || image.kind === 'video';
+      const caption = isVideo
+        ? t('img.gallery.videoMeta', { width: image.width, height: image.height, frames: image.frames || '—', seed: image.seed })
+        : esc(image.width && image.height
+          ? t('img.gallery.meta', { seed: image.seed, width: image.width, height: image.height })
+          : image.file);
+      const tile = isVideo
+        ? `<button class="img-tile-btn img-video-btn" data-open-image="${esc(image.id)}" aria-label="${esc(image.prompt || image.file)}">
+            <span class="img-video-icon" aria-hidden="true">▶</span>
+            <span class="img-video-label">${esc(t('img.gallery.video'))}</span>
+          </button>`
+        : `<button class="img-tile-btn" data-open-image="${esc(image.id)}" aria-label="${esc(image.prompt || image.file)}">
+            <img alt="" data-thumb="${esc(image.id)}" loading="lazy">
+          </button>`;
+      return `
       <figure class="img-tile" data-gallery-item="${esc(image.id)}">
-        <button class="img-tile-btn" data-open-image="${esc(image.id)}" aria-label="${esc(image.prompt || image.file)}">
-          <img alt="" data-thumb="${esc(image.id)}" loading="lazy">
-        </button>
+        ${tile}
         <figcaption>
-          <span>${esc(image.width && image.height ? t('img.gallery.meta', { seed: image.seed, width: image.width, height: image.height }) : image.file)}</span>
+          <span>${caption}</span>
           <span class="img-tile-actions">
             <button class="btn btn-ghost btn-sm" data-reveal-image="${esc(image.id)}">${esc(t('img.gallery.reveal'))}</button>
             <button class="btn btn-danger-ghost btn-sm" data-delete-image="${esc(image.id)}">${esc(t('img.gallery.delete'))}</button>
           </span>
         </figcaption>
-      </figure>`).join('');
+      </figure>`;
+    }).join('');
     hydrateThumbs(wrap);
   }
 
@@ -627,18 +783,26 @@
   async function openImage(id) {
     const dlg = $('#img-viewer-dialog');
     const img = $('#img-viewer-img');
+    const video = $('#img-viewer-video');
     if (!dlg || !img) return;
     const meta = state.gallery.find((item) => item.id === id) || {};
+    const isVideo = meta.ext === '.mp4' || meta.kind === 'video';
     img.removeAttribute('src');
+    if (video) video.removeAttribute('src');
     dlg.dataset.imageId = id;
     $('#img-viewer-caption').textContent = meta.prompt || meta.file || id;
     $('#img-viewer-meta').textContent = meta.width && meta.height
-      ? t('img.gallery.meta', { seed: meta.seed || '—', width: meta.width, height: meta.height })
+      ? (isVideo
+        ? t('img.gallery.videoMeta', { width: meta.width, height: meta.height, frames: meta.frames || '—', seed: meta.seed })
+        : t('img.gallery.meta', { seed: meta.seed || '—', width: meta.width, height: meta.height }))
       : '';
+    if (video) video.hidden = !isVideo;
+    img.hidden = isVideo;
     dlg.showModal();
     try {
       const res = await api().full(id);
-      img.src = res.data;
+      if (video) video.src = res.data;
+      else img.src = res.data;
     } catch (error) {
       toast(errText(error), 'error');
     }
@@ -693,6 +857,7 @@
       renderModels();
       renderComfyModels();
       renderPrompt();
+      renderTelaStatus();
       await loadGallery();
       renderPaths();
     } catch (error) {
@@ -757,6 +922,21 @@
   async function onClick(event) {
     const target = event.target.closest('button, [data-gallery-item]');
     if (!target) return;
+
+    if (target.dataset.imageMode) {
+      state.mode = target.dataset.imageMode;
+      applyMode();
+      return;
+    }
+    if (target.dataset.telaLoad) {
+      try {
+        await api().load(target.dataset.telaLoad);
+        state.loaded = null;
+        await refreshAll();
+        toast(t('img.prompt.loading'));
+      } catch (error) { toast(t('img.error.load', { message: errText(error) }), 'error'); }
+      return;
+    }
 
     if (target.dataset.engineInstall) {
       try { await api().installEngine(target.dataset.engineInstall); }
@@ -947,7 +1127,13 @@
 
     const dlg = $('#img-viewer-dialog');
     if (dlg) {
-      $('#img-viewer-close')?.addEventListener('click', () => dlg.close());
+      $('#img-viewer-close')?.addEventListener('click', () => {
+        dlg.close();
+        const video = $('#img-viewer-video');
+        if (video) video.hidden = true;
+        const img = $('#img-viewer-img');
+        if (img) img.hidden = false;
+      });
       $('#img-viewer-reveal')?.addEventListener('click', async () => {
         const id = dlg.dataset.imageId;
         if (id) { try { await api().revealImage(id); } catch { /* egal */ } }
@@ -1019,6 +1205,7 @@
     // #img-body steht bereits im index.html — der frühere `if (!body)`-Zweig lief
     // deshalb nie und bind() wurde nie aufgerufen (keine Listener: nichts klickbar).
     if (!state.bound) { bind(); state.bound = true; }
+    applyMode();
     refreshAll();
   }
 

@@ -2,6 +2,42 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.12] - 2026-12-05
+
+### Added — Bilder-Tab: Tela-Video und klassische Bildgenerierung
+
+- **Neue Tela-Engine** (CLI `sfumato-ai/tela`, Windows/Linux) als eigener Render-Pfad inkl. eigenem
+  Download und Tar-/Zip-Extraktion. Statt Sampler/Scheduler gibt es Frames (17–362) und Audio
+  „generieren"/„kein Audio"; Negativ-Prompt, CFG, Schrittel-Workflows (20/25/30), Seed und
+  Auflösung bleiben.
+- **Modell MiniMax H3 FL2VA** (44,28 GB in fünf Komponenten, Video, 1280×704, 12 GB VRAM /
+  40 GB RAM) im Katalog mit Download-Fortschritt und Fit-Anzeige.
+- **Getrennte Einstellungen je Modus:** Tela zeigt Frames und Audio, klassische Modelle weiterhin
+  Sampler, Scheduler und Batch. Download-Buttons und Filter (all/standard/uncensored) wirken in
+  beiden Modi.
+- **Video in Galerie und Download:** `saveMedia` speichert `.mp4` mit Sidecar (Kind `video`,
+  Frames). Der Kachel-Klick öffnet den Viewer, der als `<video>` abspielt; Download bis 250 MB.
+- **Modelldateien zentral auf Komponentenziele:** `componentDest` entscheidet, wohin ein Baustein
+  kommt (Dateiname vs. Unterpfad), mit denselben Zielen für Download, „installiert?" und Löschung.
+
+### Fixed
+
+- **Bilder-Tab beim ersten Öffnen leer:** `render()` lief `applyMode()` vor `refreshAll()`, also
+  bevor der Katalog da war; `renderModels()` griff auf `state.catalog.models` zu und warf einen
+  `TypeError` → ganze Sektion blieb leer. Jetzt null-sicher, `refreshAll()` füllt danach.
+- **Tela-Payload enthielt `batch: 1`** (Klassisch-Rest) — jetzt nur Schrittel, CFG, Größe, Seed,
+  Frames, Audio.
+- **Modelldateien landeten bei untergeordneten Komponenten im falschen Ordner** (nur Dateiname
+  statt `component.dest`): `componentDest` zentralisiert das Ziel, auch für die Prüfung
+  „installiert?" und die Löschung.
+
+### Tests
+
+- `test/image-logic.test.js`: Katalog inkl. `tela-fl2va`, Tela-Parameter (Frames 41/Default 73/
+  Clamp 362, Audio none/generate, nur bei Video-Modellen), Workflows und Fit inkl. 24-GB-GPU-Fall,
+  i18n-Keys. `npm test`: 292/292. `scripts/ui-smoke.py`: 67/67 inkl. Moduswechsel Klassisch ↔
+  Tela, Download-Button `tela-fl2va` und 18+-Filter.
+
 ## [2.0.11] - 2026-12-02
 
 ### Fixed — Bilder-Maske: alle Buttons waren tot

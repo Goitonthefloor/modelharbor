@@ -46,6 +46,45 @@
     },
     'img.hwCpu': { de: 'Keine diskrete GPU erkannt — CPU-Betrieb.', en: 'No discrete GPU detected — CPU mode.' },
 
+    /* ----------------------------- Modus / Tela ----------------------------- */
+    'img.mode.aria': { de: 'Art der Generierung wählen', en: 'Choose generation type' },
+    'img.mode.images': { de: 'Bilder', en: 'Images' },
+    'img.mode.imagesSub': { de: 'SD · ComfyUI · MiniMax H3', en: 'SD · ComfyUI · MiniMax H3' },
+    'img.mode.tela': { de: 'Tela Video', en: 'Tela Video' },
+    'img.mode.telaSub': { de: 'MiniMax H3 · Video + Audio', en: 'MiniMax H3 · Video + Audio' },
+    'img.mode.imagesNote': {
+      de: 'Bilder über die gewählte Engine — SD, ComfyUI oder MiniMax H3. Für Video schalten Sie auf „Tela Video“.',
+      en: 'Images with the selected engine — SD, ComfyUI or MiniMax H3. Switch to “Tela Video” for video.',
+    },
+    'img.mode.telaNote': {
+      de: 'Video über den tela-Client und das MiniMax-H3-Fl2VA-Modell: H.264-MP4 direkt in der App, Audio wird mit erzeugt.',
+      en: 'Video via the tela client and the MiniMax-H3 FL2VA model: H.264 MP4 right in the app, audio generated alongside.',
+    },
+    'img.tela.title': { de: 'Tela-Video', en: 'Tela Video' },
+    'img.tela.hint': {
+      de: 'Engine und Modell laden, dann im Prompt-Panel rendern. Nichts wird ohne Klick heruntergeladen.',
+      en: 'Load engine and model, then render in the prompt panel. Nothing downloads without a click.',
+    },
+    'img.tela.engine': { de: 'Engine', en: 'Engine' },
+    'img.tela.engineReady': { de: 'Tela-Client installiert', en: 'tela client installed' },
+    'img.tela.engineMissing': { de: 'Tela-Client nicht installiert', en: 'tela client not installed' },
+    'img.tela.modelReady': { de: 'Modell auf der Platte', en: 'Model on disk' },
+    'img.tela.modelMissing': { de: 'Modell noch nicht heruntergeladen', en: 'Model not downloaded yet' },
+    'img.tela.loaded': { de: 'geladen', en: 'loaded' },
+    'img.tela.hardware': {
+      de: 'Diese Rechner reicht nicht für Tela. Benötigt werden eine NVIDIA-GPU mit mindestens 12 GB VRAM und mindestens 40 GB RAM.',
+      en: 'This machine is not enough for Tela. It needs an NVIDIA GPU with at least 12 GB VRAM and at least 40 GB RAM.',
+    },
+    'img.models.telaTitle': { de: 'Tela-Modelle', en: 'Tela models' },
+    'img.models.telaHint': {
+      de: 'Video-Modelle für die tela-Engine. Laden und direkt rendern.',
+      en: 'Video models for the tela engine. Load one and render directly.',
+    },
+    'img.prompt.telaModeHint': {
+      de: 'Im Tela-Modus wird ein Tela-Video-Modell benötigt. Wähle es unten im Modell-Panel und lade es.',
+      en: 'Tela mode needs a Tela video model. Choose one below in the model panel and load it.',
+    },
+
     'img.engine.title': { de: 'Engines', en: 'Engines' },
     'img.engine.hint': {
       de: 'Eine Engine wird nur auf Klick heruntergeladen. Modelle kommen erst danach dazu — nichts davon passiert beim Setup oder App-Start.',
@@ -86,6 +125,38 @@
     'img.engine.ncnn.note': {
       de: 'Der Download umfasst das Modell (ca. 93 GB). Ohne die optionalen fixed-build-Dateien.',
       en: 'The download includes the model (about 93 GB). Without the optional fixed-build files.',
+    },
+    'img.engine.tela.desc': {
+      de: 'MiniMax-H3-Video mit dem offenen CLI-Client tela. T2V über das FL2VA-Basismodell, Audio wird direkt mit erzeugt.',
+      en: 'MiniMax-H3 video via the open tela CLI client. T2V with the FL2VA base model, audio generated alongside.',
+    },
+    'img.engine.tela.use': {
+      de: 'Für höhere Videoauflösung und echten 16:9-Kurzfilm (ca. 10,9 GB Diffusion + 25 GB Textcoder).',
+      en: 'For higher video resolution and real 16:9 short clips (about 10.9 GB diffusion plus 25 GB text encoder).',
+    },
+    'img.engine.tela.note': {
+      de: 'Vom Release-Paket geliefertes Binärprogramm (Linux x64 tar.gz / Windows x64 zip), ca. 620 MB.',
+      en: 'Binary shipped by the release package (Linux x64 tar.gz / Windows x64 zip), about 620 MB.',
+    },
+    'img.why.tela': {
+      de: 'Weiches und variabel skalierbares Videomodell mit eigener VAE- und Textencoder-Pipeline; funktioniert ohne ComfyUI.',
+      en: 'Flexible, scalable video model with its own VAE and text encoder pipeline; no ComfyUI required.',
+    },
+    'img.model.telaFl2va': {
+      de: 'MiniMax H3 FL2VA (INT4) als T2V-Video; 1280×704, bis 30 Schritte, inklusive Audio.',
+      en: 'MiniMax H3 FL2VA (INT4) as T2V video; 1280×704, up to 30 steps, audio included.',
+    },
+    'img.badge.video': { de: 'Video', en: 'Video' },
+    'img.prompt.frames': { de: 'Frames (Video)', en: 'Frames (video)' },
+    'img.prompt.audio': { de: 'Audio', en: 'Audio' },
+    'img.prompt.audioHint': { de: 'Audio erzeugen oder deaktivieren; ohne Referenzdatei.', en: 'Generate or disable audio; no reference file.' },
+    'img.prompt.audioGenerate': { de: 'Automatisch erzeugen', en: 'Generate automatically' },
+    'img.prompt.audioNone': { de: 'Deaktivieren', en: 'Disable' },
+    'img.prompt.videoHint': { de: 'Video läuft direkt im selben Fenster; Ladezeiten deutlich länger als bei Bildern.', en: 'Video renders in the same window; load times are much longer than for images.' },
+    'img.gallery.video': { de: 'Video', en: 'Video' },
+    'img.gallery.videoMeta': {
+      de: 'Video · {width}×{height} · {frames} Frames · {seed}',
+      en: 'Video · {width}×{height} · {frames} frames · seed {seed}',
     },
     'img.engine.comfy.name': { de: 'ComfyUI', en: 'ComfyUI' },
     'img.engine.comfy.desc': {
@@ -149,6 +220,7 @@
     'img.runtime.vulkan': { de: 'Vulkan', en: 'Vulkan' },
     'img.runtime.ncnn': { de: 'ncnn', en: 'ncnn' },
     'img.runtime.comfy': { de: 'ComfyUI', en: 'ComfyUI' },
+    'img.runtime.tela': { de: 'tela', en: 'tela' },
     'img.why.sdCppVulkan': {
       de: 'Deine GPU hat genug VRAM — die eingebaute Vulkan-Engine rendert lokal, ohne Zusatzsoftware.',
       en: 'Your GPU has enough VRAM — the built-in Vulkan engine renders locally, no extra software.',
@@ -179,6 +251,11 @@
     'img.fit.hybrid': { de: 'Teilweise GPU, Rest RAM', en: 'Partial GPU, rest RAM' },
     'img.fit.ram': { de: 'Nur RAM/CPU', en: 'RAM/CPU only' },
     'img.fit.tooBig': { de: 'Zu groß für diesen Rechner', en: 'Too big for this machine' },
+    'img.fit.too-big': { de: 'Zu groß für diesen Rechner', en: 'Too big for this machine' },
+    'img.fit.too-bigDetail': {
+      de: 'Braucht ca. {needVram} GB VRAM oder {needRam} GB RAM; hier nicht sinnvoll.',
+      en: 'Needs about {needVram} GB VRAM or {needRam} GB RAM; not sensible here.',
+    },
     'img.fit.unknown': { de: 'Unbekannt', en: 'Unknown' },
     'img.fit.gpuDetail': {
       de: '{needVram} GB VRAM empfohlen, {vram} GB vorhanden.',
@@ -248,6 +325,9 @@
     'img.wf.flux.fast': { de: '4 Schritte, 768 px.', en: '4 steps, 768 px.' },
     'img.wf.flux.balanced': { de: '4 Schritte, 1024 px.', en: '4 steps, 1024 px.' },
     'img.wf.flux.quality': { de: '4 Schritte, 1280 px.', en: '4 steps, 1280 px.' },
+    'img.wf.tela.fast': { de: '20 Schritte, 1280×704, Video.', en: '20 steps, 1280×704, video.' },
+    'img.wf.tela.balanced': { de: '25 Schritte, 1280×704, Video.', en: '25 steps, 1280×704, video.' },
+    'img.wf.tela.quality': { de: '30 Schritte, 1280×704, Video.', en: '30 steps, 1280×704, video.' },
     'img.wf.sdxlTurbo.fast': { de: '1 Schritt, 768 px.', en: '1 step, 768 px.' },
     'img.wf.sdxlTurbo.balanced': { de: '2 Schritte, 1024 px.', en: '2 steps, 1024 px.' },
     'img.wf.sdxlTurbo.quality': { de: '4 Schritte, 1024 px.', en: '4 steps, 1024 px.' },

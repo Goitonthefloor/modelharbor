@@ -13,7 +13,7 @@ const i18n = require('../ui/i18n');
 const models = require('./models');
 const backends = require('./backends');
 const { verifyDownload } = require('./integrity');
-const { model, engine, componentFileName, pickEngineAsset, isImageId, imageId, ENGINE_IDS } = require('./image-logic');
+const { model, engine, componentDest, componentFileName, pickEngineAsset, isImageId, imageId, ENGINE_IDS } = require('./image-logic');
 
 const HF = 'https://huggingface.co';
 
@@ -148,9 +148,7 @@ async function modelFilePlan(modelId) {
       }));
     }
     for (const file of picked) {
-      let dest = path.basename(file.path);
-      if (component.prefix) dest = file.path;
-      else if (component.base && component.base.includes('/')) dest = path.basename(component.base);
+      const dest = component.dest || (component.prefix ? file.path : componentDest(component));
       plan.push({
         repo: component.repo,
         source: file.path,
@@ -176,9 +174,11 @@ async function isModelInstalled(modelId, modelsDir) {
       if (!(await fileExists(core)) || !(await fileExists(encoder))) return false;
       continue;
     }
-    const target = component.base && component.base.includes('/')
-      ? path.join(dir, path.basename(component.base))
-      : path.join(dir, componentFileName(component));
+    const target = component.dest
+      ? path.join(dir, component.dest)
+      : (component.base && component.base.includes('/')
+        ? path.join(dir, path.basename(component.base))
+        : path.join(dir, componentFileName(component)));
     if (!(await fileExists(target))) return false;
   }
   return true;
@@ -275,7 +275,8 @@ async function deleteModelFiles(modelId, modelsDir) {
 }
 
 const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
-const IMAGE_EXT = ['.png', '.jpg', '.jpeg', '.webp'];
+const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
+const IMAGE_EXT = ['.png', '.jpg', '.jpeg', '.webp', '.mp4'];
 
 async function engineRelease(engineId) {
   const def = engine(engineId);
@@ -355,7 +356,7 @@ async function installEngine({ engineId, backendsDir, onProgress = () => {}, sig
     onProgress({ phase: 'extract', engineId, file: asset.name, percent: 100 });
     await fsp.rm(targetDir, { recursive: true, force: true });
     await fsp.mkdir(targetDir, { recursive: true });
-    await backends.extractZipSafe(archive, targetDir);
+    await backends.extractArchiveSafe(archive, targetDir);
     const binary = await findEngineBinary(engineId, targetDir);
     if (!binary) {
       throw new Error(i18n.t('img.error.engineBinary', { id: engineId }));
@@ -468,7 +469,9 @@ async function galleryList(imagesDir, limit = 24) {
       cfg: meta.cfg == null ? null : meta.cfg,
       width: meta.width || null,
       height: meta.height || null,
+      kind: meta.kind || (ext === '.mp4' ? 'video' : 'image'),
       elapsedMs: meta.elapsedMs || null,
+      frames: meta.frames == null ? null : meta.frames,
     });
   }
   images.sort((a, b) => b.mtime - a.mtime);
@@ -483,30 +486,7 @@ function galleryVersion(list) {
 
 /** Legt PNG und JSON-Sidecar ab; die Sidecar-Daten sind die Galerie-Wahrheit. */
 async function saveImage({ imagesDir, buffer, meta }) {
-  await fsp.mkdir(imagesDir, { recursive: true });
-  let id = imageId();
-  let file = id + '.png';
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    if (!fs.existsSync(path.join(imagesDir, file))) break;
-    id = imageId();
-    file = id + '.png';
-  }
-  const payload = {
-    ...meta,
-    id,
-    file,
-    createdAt: new Date().toISOString(),
-  };
-  await fsp.writeFile(path.join(imagesDir, file), buffer);
-  await fsp.writeFile(path.join(imagesDir, id + '.json'), JSON.stringify(payload, null, 2), 'utf8');
-  return {
-    id,
-    file,
-    bytes: buffer.length,
-    width: payload.width || null,
-    height: payload.height || null,
-    seed: payload.seed == null ? null : payload.seed,
-  };
+  return saveMedia({ imagesDir, buffer, ext: '.png', meta });
 }
 
 async function imagePath(imagesDir, id) {
@@ -528,11 +508,50 @@ function mimeFor(file) {
   const ext = path.extname(file).toLowerCase();
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.webp') return 'image/webp';
+  if (ext === '.mp4') return 'video/mp4';
   return 'image/png';
+}
+
+async function saveMedia({ imagesDir, buffer, ext, meta }) {
+  const safeExt = /^\.[a-z0-9]{2,5}$/i.test(String(ext || ''))
+    ? '.' + String(ext).replace(/^\./, '').toLowerCase()
+    : '.png';
+  await fsp.mkdir(imagesDir, { recursive: true });
+  let id = imageId();
+  let file = id + safeExt;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (!fs.existsSync(path.join(imagesDir, file))) break;
+    id = imageId();
+    file = id + safeExt;
+  }
+  const payload = {
+    ...meta,
+    id,
+    file,
+    ext: safeExt,
+    kind: meta.kind || (safeExt === '.mp4' ? 'video' : 'image'),
+    createdAt: new Date().toISOString(),
+  };
+  await fsp.writeFile(path.join(imagesDir, file), buffer);
+  await fsp.writeFile(path.join(imagesDir, id + '.json'), JSON.stringify(payload, null, 2), 'utf8');
+  return {
+    id,
+    file,
+    ext: safeExt,
+    bytes: buffer.length,
+    width: payload.width || null,
+    height: payload.height || null,
+    seed: payload.seed == null ? null : payload.seed,
+  };
 }
 
 async function imageData(imagesDir, id, nativeImage, maxWidth = 420) {
   const file = await imagePath(imagesDir, id);
+  if (path.extname(file).toLowerCase() === '.mp4') {
+    const stat = await fsp.stat(file);
+    if (stat.size > MAX_VIDEO_BYTES) throw new Error(i18n.t('img.error.imageTooBig'));
+    return '';
+  }
   if (nativeImage) {
     try {
       let image = nativeImage.createFromPath(file);
@@ -554,7 +573,8 @@ async function imageData(imagesDir, id, nativeImage, maxWidth = 420) {
 async function imageFull(imagesDir, id) {
   const file = await imagePath(imagesDir, id);
   const stat = await fsp.stat(file);
-  if (stat.size > MAX_IMAGE_BYTES) throw new Error(i18n.t('img.error.imageTooBig'));
+  const limit = path.extname(file).toLowerCase() === '.mp4' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+  if (stat.size > limit) throw new Error(i18n.t('img.error.imageTooBig'));
   const data = await fsp.readFile(file);
   return { id, mime: mimeFor(file), bytes: stat.size, data: 'data:' + mimeFor(file) + ';base64,' + data.toString('base64') };
 }
@@ -568,7 +588,6 @@ async function deleteImage(imagesDir, id) {
 
 module.exports = {
   HF,
-  encodePath,
   downloadStream,
   hfFiles,
   modelFilePlan,
@@ -583,6 +602,7 @@ module.exports = {
   diskFreeGB,
   galleryList,
   galleryVersion,
+  saveMedia,
   saveImage,
   imagePath,
   imageData,

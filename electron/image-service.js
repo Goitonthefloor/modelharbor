@@ -782,7 +782,8 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
     try {
       if (job.engineId === 'sd-cpp') await runSdJob(job);
       else if (job.engineId === 'ncnn-h3') await runNcnnJob(job);
-      else if (job.engineId === 'comfyui') await runComfyJob(job);
+      else if (job.engineId === 'tela') await runTelaJob(job);
+       else if (job.engineId === 'comfyui') await runComfyJob(job);
       else throw new Error('Unbekannte Engine: ' + job.engineId);
       if (job.cancelRequested) {
         job.state = 'cancelled';
@@ -979,6 +980,81 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       await refreshGalleryVersion();
       job.percent = Math.round(((index + 1) / count) * 100);
     }
+  }
+
+  async function runTelaJob(job) {
+    const cfg = imageSettings();
+    const installed = await dl.listInstalledEngines(cfg.paths.backendsDir);
+    const manifest = installed.find((item) => item.id === 'tela');
+    if (!manifest) throw new Error(i18n.t('img.error.engineMissing', { id: 'tela' }));
+    const modelDir = path.join(cfg.paths.modelsDir, job.modelId);
+    job.count = 1;
+    if (job.cancelRequested) throw new Error(i18n.t('img.error.aborted'));
+    job.phase = 'tela';
+    job.percent = 2;
+    const out = path.join(os.tmpdir(), 'mh-' + job.id + '.mp4');
+    const args = logic.telaArgs(job.modelId, modelDir, job.params, out);
+    await new Promise((resolve, reject) => {
+      const child = spawn(manifest.serverPath, args, {
+        cwd: path.dirname(manifest.serverPath),
+        env: engineEnv(manifest.serverPath),
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      });
+      job.child = child;
+      let tail = '';
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        reject(new Error(i18n.t('img.error.timeout')));
+      }, 120 * 60 * 1000);
+      child.stderr.on('data', (chunk) => {
+        tail = (tail + chunk.toString()).slice(-4000);
+      });
+      child.once('error', (error) => {
+        clearTimeout(timer);
+        job.child = null;
+        reject(error);
+      });
+      child.once('exit', (status) => {
+        clearTimeout(timer);
+        job.child = null;
+        if (job.cancelRequested) { resolve(-1); return; }
+        if (status === 0) resolve(0);
+        else reject(new Error((tail || ('tela beendet mit Code ' + status)).slice(-800)));
+      });
+    });
+    if (job.cancelRequested) throw new Error(i18n.t('img.error.aborted'));
+    let buffer = null;
+    try { buffer = await fsp.readFile(out); } catch { buffer = null; }
+    await fsp.rm(out, { force: true }).catch(() => {});
+    if (!buffer || !buffer.length) throw new Error(i18n.t('img.error.emptyResponse'));
+    const saved = await dl.saveMedia({
+      imagesDir: cfg.paths.imagesDir,
+      buffer,
+      ext: '.mp4',
+      meta: {
+        engineId: 'tela',
+        modelId: job.modelId,
+        modelName: job.modelName,
+        prompt: job.prompt,
+        negative: '',
+        params: job.params,
+        seed: job.params.seed,
+        steps: job.params.steps,
+        cfg: job.params.cfg,
+        sampler: 'euler',
+        scheduler: 'discrete',
+        width: job.params.width,
+        height: job.params.height,
+        frames: job.params.frames || 73,
+        audio: job.params.audio || 'generate',
+        kind: 'video',
+        elapsedMs: Date.now() - job.startedAt,
+      },
+    });
+    job.files.push(saved);
+    await refreshGalleryVersion();
+    job.percent = 100;
   }
 
   function collectComfyImages(entry) {

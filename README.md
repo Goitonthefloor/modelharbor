@@ -64,6 +64,11 @@ right way.
 - **HuggingFace search.** You can search any GGUF repo, check file size and the hardware
   estimate before downloading, and then load it. Downloads resume after an interruption and
   multi-part models are fetched completely.
+- **Images and short videos.** The Images tab generates still images and short videos from a
+  prompt. The classic image models run with sampler, scheduler and batch settings; the new
+  Tela engine runs the MiniMax H3 FL2VA video model with a frame count (17–362), audio
+  generation or none, and still keeps negative prompt, CFG, steps and seed. Results land in
+  the gallery with download and the exact parameters used.
 - **Four presets** with real llama.cpp sampler chains:
   - **Balanced**: everyday use, questions and explanations
   - **Creative**: more variety (DRY + XTC)
@@ -134,12 +139,12 @@ The ready-made packages live in `dist/`:
 
 | Platform | File | Status |
 |---|---|---|
-| Windows 10/11 (x64) | `dist/ModelHarbor Setup 1.8.2.exe` | built with `npm run dist:win` (Wine cross-build, unsigned) |
-| Linux (x64) | `dist/ModelHarbor-1.8.2.AppImage` | built, start-tested (126 MB) |
+| Windows 10/11 (x64) | `dist/ModelHarbor Setup 2.0.12.exe` | built with `npm run dist:win` (Wine cross-build, unsigned) |
+| Linux (x64) | `dist/ModelHarbor-2.0.12.AppImage` | built, start-tested |
 | macOS (Apple Silicon / Intel) | `ModelHarbor-<version>-arm64.dmg` / `-x64.dmg` | build with `npm run dist:mac` (on a Mac) |
 
 Both current packages are attached to the [GitHub release](https://github.com/Goitonthefloor/modelharbor/releases/latest)
-as `ModelHarbor-1.8.2.AppImage` and `ModelHarbor-Setup-1.8.2.exe`.
+as `ModelHarbor-2.0.12.AppImage` and `ModelHarbor-Setup-2.0.12.exe`.
 
 On first start the app walks you through the setup: check hardware, install a backend,
 pick a model.
