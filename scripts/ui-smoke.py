@@ -455,6 +455,44 @@ with sync_playwright() as p:
           longpath["wrap"] == "anywhere" and longpath["overflow"] <= 1 and longpath["showsPath"],
           json.dumps(longpath, ensure_ascii=False))
 
+    # Filter in der Installierten-Ansicht
+    filt = page.evaluate("""async () => {
+      window.api.models.local = async () => ([
+        { id: 'f1', repo: 'Qwen/Qwen3-8B', file: 'Qwen3-8B-Q4_K_M.gguf', sizeLabel: '4.7 GB', path: '/tmp/models/qwen.gguf', quant: 'Q4_K_M', fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt', gpuLayers: 999 } },
+        { id: 'f2', repo: 'meta-llama/Llama-3.1-8B', file: 'Llama-3.1-8B-Q5_K_M.gguf', sizeLabel: '5.0 GB', path: '/tmp/models/llama.gguf', quant: 'Q5_K_M', fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt', gpuLayers: 999 } },
+        { id: 'f3', repo: 'thinkdiff/llava-next', file: 'llava-Q4_0.gguf', sizeLabel: '3.1 GB', path: '/tmp/models/llava.gguf', quant: 'Q4_0', fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt', gpuLayers: 999 } },
+        { id: 'f4', repo: 'TheBloke/whisper-large-v3-GGUF', file: 'whisper-Q5_K_M.gguf', sizeLabel: '3.0 GB', path: '/tmp/models/whisper.gguf', quant: 'Q5_K_M', fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt', gpuLayers: 999 } },
+      ]);
+      state.localFilter = '';
+      await refreshLocal();
+      const input = document.querySelector('#local-filter');
+      const rows = () => [...document.querySelectorAll('#local-list .row')].map((r) => r.textContent);
+      input.value = 'qwen';
+      input.dispatchEvent(new Event('input'));
+      const qwen = rows();
+      const countFiltered = document.querySelector('#local-count').textContent;
+      input.value = 'q5_k_m';
+      input.dispatchEvent(new Event('input'));
+      const q5 = rows();
+      input.value = 'does-not-exist';
+      input.dispatchEvent(new Event('input'));
+      const none = { text: document.querySelector('#local-list').textContent, count: document.querySelector('#local-count').textContent };
+      input.value = '';
+      input.dispatchEvent(new Event('input'));
+      return {
+        qwenCount: qwen.length, qwenFirst: qwen[0] ? qwen[0].slice(0, 40) : null, countFiltered,
+        q5Count: q5.length,
+        noneText: none.text, noneCount: none.count,
+        allCount: rows().length, countAll: document.querySelector('#local-count').textContent,
+      };
+    }""")
+    check("Installiert: Filter nach Datei/Quant, Zaehler und Leerzustand",
+          filt["qwenCount"] == 1 and "Qwen/Qwen3-8B" in filt["qwenFirst"]
+          and filt["q5Count"] == 2 and filt["countFiltered"] == "(1/4)"
+          and filt["allCount"] == 4 and filt["countAll"] == "(4)"
+          and "Keine Treffer" in filt["noneText"] and filt["noneCount"] == "",
+          json.dumps(filt, ensure_ascii=False))
+
     # Feature: Agent-View (Mini-Agent / Computer-Nutzung) rendert Hinweise + Hardware-Empfehlung
     page.evaluate("setView('agent')")
     page.wait_for_timeout(250)
@@ -1059,6 +1097,77 @@ with sync_playwright() as p:
     check("Bilder: Download-Button ruft api().downloadModel auf",
           img["dlCalls"] == [img["dlId"]] and img["dlId"], json.dumps(img["dlCalls"]))
     check("Bilder: 18+-Chip oeffnet Bestaetigungsdialog", img["confirmOpen"], json.dumps(img))
+
+    # Feature: globaler Download-Indikator (Ring + %) für ALLE Downloads,
+    # unabhängig vom Tab — Karten/Listen im Hintergrund bleiben unberührt.
+    page.evaluate("() => Downloads.list().forEach((d) => Downloads.remove(d.id))")
+    page.evaluate("""() => {
+      window.__handlers['download:progress']({
+        phase: 'download', downloadId: 'smoke-1', repo: 'test/model',
+        file: 'model.gguf', totalBytes: 1000, doneBytes: 420, percent: 42,
+      });
+    }""")
+    page.wait_for_timeout(200)
+    hub = page.evaluate("""() => {
+      const el = document.querySelector('#download-hub');
+      if (!el) return { exists: false };
+      return {
+        exists: true,
+        hidden: el.classList.contains('is-hidden'),
+        pct: el.querySelector('.dlg-pct').textContent,
+        offset: el.querySelector('.dlg-arc').style.strokeDashoffset,
+        label: el.querySelector('.dlg-label').textContent,
+        rows: el.querySelectorAll('.dlg-row').length,
+      };
+    }""")
+    check("Download: Hub ist sichtbar", hub.get("exists") and not hub.get("hidden"), json.dumps(hub))
+    check("Download: Hub zeigt 42 % daneben", hub.get("pct") == "42 %", json.dumps(hub))
+    check("Download: Ring ist auf 42 % gestellt",
+          abs(float(hub.get("offset", "94.25")) - 94.2478 * 0.58) < 1.0, json.dumps(hub))
+    check("Download: Hub zeigt die Datei als Label", "model.gguf" in (hub.get("label") or ""), json.dumps(hub))
+
+    page.click('.dlg-btn')
+    page.wait_for_timeout(150)
+    pop = page.evaluate("""() => ({
+      open: !document.querySelector('.dlg-pop').hidden,
+      expanded: document.querySelector('.dlg-btn').getAttribute('aria-expanded'),
+      text: document.querySelector('.dlg-row') ? document.querySelector('.dlg-row').textContent : '',
+    })""")
+    check("Download: Liste oeffnet auf Klick", pop["open"] and pop["expanded"] == "true", json.dumps(pop))
+    check("Download: Liste zeigt Datei und 42 %", "model.gguf" in pop["text"] and "42 %" in pop["text"], json.dumps(pop))
+
+    page.click('.dlg-row-x')
+    page.wait_for_timeout(150)
+    hidden = page.evaluate("() => document.querySelector('#download-hub').classList.contains('is-hidden')")
+    check("Download: X schliesst den Eintrag, Hub verschwindet", hidden)
+
+    # Mehrere Downloads: Gewichtung nach Bytes statt Durchschnitt
+    page.evaluate("""() => {
+      Downloads.add('smoke-a', { state: 'running', label: 'A', percent: 25, doneBytes: 25, totalBytes: 100 });
+      Downloads.add('smoke-b', { state: 'running', label: 'B', percent: 75, doneBytes: 75, totalBytes: 100 });
+    }""")
+    page.wait_for_timeout(150)
+    pct2 = page.evaluate("() => document.querySelector('.dlg-pct').textContent")
+    check("Download: mehrere Downloads gewichten nach Bytes (50 %)", pct2 == "50 %", pct2)
+
+    # Bild-Download laeuft ueber dasselbe Hub-Element (neues Event-Image-Service)
+    page.evaluate("""() => window.__handlers['images:download:progress']({
+      kind: 'model', file: 'model.safetensors', state: 'running',
+      percent: 12, doneBytes: 120, totalBytes: 1000,
+    })""")
+    page.wait_for_timeout(150)
+    pct3 = page.evaluate("() => document.querySelector('.dlg-pct').textContent")
+    check("Download: Bild-Modelle im selben Hub (18 %)", pct3 == "18 %", pct3)
+
+    # Fertiger Download verschwindet nach der Pause
+    page.evaluate("() => Downloads.list().forEach((d) => Downloads.remove(d.id))")
+    page.wait_for_timeout(150)
+    page.evaluate("""() => Downloads.add('smoke-done', {
+      state: 'done', label: 'fertig', percent: 100, doneBytes: 10, totalBytes: 10,
+    }, { keepFor: 120 })""")
+    page.wait_for_timeout(260)
+    hidden2 = page.evaluate("() => document.querySelector('#download-hub').classList.contains('is-hidden')")
+    check("Download: fertiger Download verschwindet", hidden2)
 
     browser.close()
 

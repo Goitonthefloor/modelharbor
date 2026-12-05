@@ -246,7 +246,9 @@ const MODELS = [
   speed: 3,
   sizeGB: 44.28,
   needVramGB: 12,
-  needRamGB: 40,
+  // 32 GB reichen: LLM (int8 ~25,3) + int8-VAE (2,6) + Audio-VAE (0,6) + OS-Headroom.
+  // Die 44,3 GB sind die Gesamtgröße der Komponenten, nicht die gleichzeitig benötigte Menge.
+  needRamGB: 32,
   steps: { min: 10, max: 30, def: 25 },
   cfg: { min: 1, max: 2, def: 1 },
   width: 1280,

@@ -76,6 +76,22 @@ test('Bilder: Fit stuft 12-GB-GPU-Modelle als GPU-faehig ein', () => {
   assert.equal(logic.evaluateModelFit('flux1-schnell', GPU12, 200).verdict, 'hybrid');
 });
 
+test('Bilder: MiniMax H3 FL2VA laeuft auf 12 GB VRAM / 32 GB RAM (hybrid)', () => {
+  const fit = logic.evaluateModelFit('tela-fl2va', GPU12, 200);
+  assert.equal(fit.verdict, 'hybrid');
+  assert.equal(fit.canRun, true);
+  assert.equal(fit.offload, true);
+  assert.equal(fit.vars.needRam, 32);
+  assert.equal(fit.vars.needVram, 12);
+});
+
+test('Bilder: FL2VA braucht mindestens 32 GB System-RAM', () => {
+  const fit = logic.evaluateModelFit('tela-fl2va',
+    { gpus: [{ name: 'RTX 4070', vendor: 'NVIDIA', vramGB: 12 }], totalMemGB: 24 }, 200);
+  assert.equal(fit.verdict, 'too-big');
+  assert.equal(fit.canRun, false);
+});
+
 test('Bilder: ohne GPU und wenig RAM ist nichts lauffaehig', () => {
   for (const id of ['z-image-turbo', 'sd-1.5', 'flux1-schnell']) {
     const fit = logic.evaluateModelFit(id, NO_GPU, 200);

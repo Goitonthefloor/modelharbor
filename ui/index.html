@@ -153,6 +153,9 @@
         </div>
 
         <div class="tab-body is-hidden" id="tab-local" role="tabpanel" aria-labelledby="tab-btn-local" tabindex="0">
+          <div class="searchbar">
+            <input type="search" id="local-filter" class="input" placeholder="Installiert filtern …" aria-label="Installiert filtern" data-i18n-placeholder="models.localFilter" data-i18n-aria-label="models.localFilter">
+          </div>
           <div class="list" id="local-list"></div>
         </div>
       </section>
@@ -306,6 +309,7 @@
        window.api-Brücke über HTTP; in der Desktop-App tut es nichts. -->
   <script src="webapi.js"></script>
   <script src="images.js"></script>
+  <script src="downloads.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

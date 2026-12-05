@@ -72,8 +72,8 @@
     'img.tela.modelMissing': { de: 'Modell noch nicht heruntergeladen', en: 'Model not downloaded yet' },
     'img.tela.loaded': { de: 'geladen', en: 'loaded' },
     'img.tela.hardware': {
-      de: 'Diese Rechner reicht nicht für Tela. Benötigt werden eine NVIDIA-GPU mit mindestens 12 GB VRAM und mindestens 40 GB RAM.',
-      en: 'This machine is not enough for Tela. It needs an NVIDIA GPU with at least 12 GB VRAM and at least 40 GB RAM.',
+      de: 'Diese Rechner reicht nicht für Tela. Benötigt werden eine NVIDIA-GPU mit mindestens 12 GB VRAM und mindestens 32 GB RAM.',
+      en: 'This machine is not enough for Tela. It needs an NVIDIA GPU with at least 12 GB VRAM and at least 32 GB RAM.',
     },
     'img.models.telaTitle': { de: 'Tela-Modelle', en: 'Tela models' },
     'img.models.telaHint': {
@@ -377,6 +377,8 @@
     'img.prompt.loading': { de: 'Modell wird geladen …', en: 'Loading model...' },
     'img.prompt.unload': { de: 'Entladen', en: 'Unload' },
     'img.prompt.loaded': { de: 'Geladen', en: 'Loaded' },
+    'img.prompt.lastUsed': { de: 'Zuletzt verwendet', en: 'Last used' },
+    'img.job.speed': { de: '{n} Schritte/s', en: '{n} it/s' },
     'img.prompt.noModel': { de: 'Noch kein Modell geladen.', en: 'No model loaded yet.' },
     'img.prompt.readyHint': {
       de: 'Modell bereit. Prompt und Optionen stehen zur Verfügung.',
@@ -967,6 +969,11 @@
       en: 'No models downloaded yet.<br>Browse the catalog or search HuggingFace.',
     },
     'models.localError': { de: 'Lokale Modelle konnten nicht gelesen werden: {message}', en: 'Could not read local models: {message}' },
+    'models.localFilter': { de: 'Installiert filtern …', en: 'Filter installed …' },
+    'models.localNoResults': {
+      de: 'Keine Treffer für „{q}“.',
+      en: 'No matches for “{q}”.',
+    },
     'models.deleteTitle': { de: 'Modell wirklich löschen?', en: 'Really delete this model?' },
 
     /* ----------------------------- Setup ----------------------------- */
@@ -1429,6 +1436,16 @@
     'backendNote.win-prism-cpu': { en: "PrismML CPU for Windows." },
     'backendNote.macos-prism-arm64': { en: "PrismML Metal for M1/M2/M3/M4." },
     'backendNote.macos-x64': { en: "For Intel Macs. Metal support is limited there." },
+
+    'download.hub.title': { de: 'Downloads', en: 'Downloads' },
+    'download.hub.aria': { de: 'Downloads anzeigen', en: 'Show downloads' },
+    'download.hub.count': { de: '{count} Downloads', en: '{count} downloads' },
+    'download.hub.update': { de: 'App-Update', en: 'App update' },
+    'download.hub.backend': { de: 'Backend', en: 'Backend' },
+    'download.hub.engine': { de: 'Bild-Engine', en: 'Image engine' },
+    'download.hub.imageModel': { de: 'Bildmodell', en: 'Image model' },
+    'download.hub.dismiss': { de: 'Download schließen', en: 'Dismiss download' },
+    'download.hub.close': { de: 'Schließen', en: 'Close' },
   };
 
   function modelBlurb(repo, fallback) {

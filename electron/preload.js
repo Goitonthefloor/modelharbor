@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const ALLOWED_EVENTS = new Set([
   'download:progress',
   'backend:progress',
+  'images:download:progress',
   'server:log',
   'server:state',
   'update:available',

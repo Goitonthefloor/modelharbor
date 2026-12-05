@@ -73,15 +73,57 @@
     return entry ? entry.name : id;
   }
 
-  function loadedEntry() {
-    const st = state.status;
-    if (!st || !st.engine || !st.engine.modelId) return null;
-    const id = st.engine.modelId;
+  function loadedEntryById(id) {
+    if (!id) return null;
     if (id.startsWith('ckpt:')) {
       return { id, name: id.slice(5), isComfy: true, workflows: [], content: 'unknown' };
     }
     const found = (state.catalog && state.catalog.models || []).find((m) => m.id === id);
-    return found || { id, name: st.engine.modelName || id, workflows: [] };
+    return found || { id, name: id, workflows: [] };
+  }
+
+  function loadedEntry() {
+    return loadedEntryById(state.status && state.status.engine && state.status.engine.modelId);
+  }
+
+  function firstInstalledModel() {
+    const models = (state.catalog && state.catalog.models) || [];
+    const installed = models.filter((m) => m.installed && !m.isComfy);
+    const prefs = state.mode === 'tela' ? ['tela', null] : ['sd-cpp', 'ncnn-h3', 'comfyui', null];
+    for (const engineId of prefs) {
+      const found = installed.find((m) => (engineId ? m.engine === engineId : true));
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /**
+   * Eine einzige Wahrheit fuer den Prompt-Bereich: welches Modell angezeigt wird und ob es
+   * gerade im Engine-Prozess laeuft. Unabhaengig davon, ob der Panel neu gezeichnet wird
+   * oder nur per Poll aktualisiert wird — so kann der Indikator nicht hinterherhinken.
+   */
+  function promptModelState(st) {
+    const status = st || state.status || {};
+    const engine = status.engine || {};
+    const engineModel = loadedEntryById(engine.modelId);
+    const jobModelId = status.job && status.job.modelId ? status.job.modelId : null;
+    const jobModel = jobModelId ? loadedEntryById(jobModelId) : null;
+    const loadedModel = engine.state === 'running' ? (engineModel || jobModel) : null;
+    const isLoaded = !!loadedModel && (!engine.modelId || engine.modelId === loadedModel.id);
+    const model = loadedModel || jobModel || state.loaded || firstInstalledModel();
+    return { status, engine, engineModel, jobModel, jobModelId, loadedModel, model, isLoaded, loading: engine.state === 'loading' };
+  }
+
+  function loadedRowHtml(isLoaded, model, canLoad) {
+    return `<div class="img-loaded">
+        <span class="dot ${isLoaded ? 'dot-ok' : 'dot-pending'}"></span>
+        <strong>${esc(isLoaded ? t('img.prompt.loaded') : t('img.prompt.lastUsed'))}:</strong> ${esc(model.name)}
+        ${isLoaded ? `<span class="badge badge-backend">${esc(t('img.runtime.vulkan'))}</span>` : ''}
+        <div class="row-actions">
+          ${isLoaded ? `<button class="btn btn-danger-ghost btn-sm" id="img-unload">${esc(t('img.prompt.unload'))}</button>` : ''}
+          ${!isLoaded && canLoad ? `<button class="btn btn-primary btn-sm" data-model-load="${esc(model.id)}">${esc(t('img.prompt.load'))}</button>` : ''}
+        </div>
+      </div>`;
   }
 
   /* ------------------------------- Aufbau ------------------------------- */
@@ -425,9 +467,11 @@
     const dl = st.download || {};
     const engineBusy = dl.kind === 'engine' && dl.engineId === 'tela';
     const modelBusy = dl.kind === 'model' && dl.modelId === 'tela-fl2va';
+    const dlBusy = engineBusy || modelBusy;
     const engineInstalled = !!(engineEntry && engineEntry.installed);
     const modelInstalled = !!(modelEntry && modelEntry.installed);
-    const loaded = !!(st.engine && st.engine.engineId === 'tela' && st.engine.modelId === 'tela-fl2va');
+    const loaded = !!(st.engine && st.engine.engineId === 'tela' && st.engine.modelId === 'tela-fl2va' && st.engine.state === 'running');
+    const telaLoading = !!(st.engine && st.engine.state === 'loading' && st.engine.modelId === 'tela-fl2va');
     const fit = modelEntry && modelEntry.fit ? modelEntry.fit : null;
     const fitText = fit ? t(fit.detailKey, fit.vars, '') : '';
 
@@ -441,7 +485,9 @@
     if (modelInstalled) {
       modelActions = loaded
         ? `<span class="badge badge-gpu">${esc(t('img.tela.loaded'))}</span>`
-        : `<button class="btn btn-primary btn-sm" data-tela-load="tela-fl2va">${esc(t('img.prompt.load'))}</button>`;
+        : telaLoading
+          ? `<span class="muted">${esc(t('img.prompt.loading'))}</span>`
+          : `<button class="btn btn-primary btn-sm" data-tela-load="tela-fl2va">${esc(t('img.prompt.load'))}</button>`;
     } else if (fit && !fit.canRun) {
       modelActions = `<button class="btn btn-ghost btn-sm" disabled title="${esc(fitText)}">${esc(t('img.badge.experimental'))}</button>`;
     } else {
@@ -468,6 +514,9 @@
           <div class="row-actions">${modelActions}</div>
         </div>
         ${fit && !fit.canRun ? `<p class="img-error">${esc(t('img.tela.hardware'))}</p>` : ''}
+        ${dlBusy ? `<div class="progress"><div class="progress-fill" style="width:${Number(dl.percent) || 0}%"></div></div>
+          <div class="progress-label"><span>${esc(dl.kind === 'engine' ? t('img.download.engineHint') : (dl.file || ''))}</span><span>${Number(dl.percent) || 0} %</span></div>
+          <div class="img-progress-actions"><button class="btn btn-ghost btn-sm" id="img-dl-cancel">${esc(t('img.download.cancel'))}</button></div>` : ''}
       </div>`;
   }
 
@@ -477,20 +526,26 @@
     const wrap = $('#img-prompt');
     if (!wrap) return;
     const st = state.status || {};
-    const engine = st.engine || {};
-    const model = loadedEntry();
-    const loading = engine.state === 'loading';
+    const telaMode = state.mode === 'tela';
+    const { engine, engineModel, model, isLoaded, loading } = promptModelState(st);
+    const wrongEngine = telaMode && engine.state === 'running' && engineModel && engineModel.engine !== 'tela';
     const errorLine = engine.state === 'error' && engine.error
       ? `<p class="img-error">${esc(t('img.error.load', { message: engine.error }))}</p>` : '';
-
-    const telaMode = state.mode === 'tela';
-    const mismatch = telaMode && model && model.engine !== 'tela';
-    if (!model || mismatch) {
+    if (!model) {
       wrap.innerHTML = `
         ${loading ? `<p class="muted">${esc(t('img.prompt.loading'))}</p>` : ''}
         ${errorLine}
         <div class="img-locked">
-          <p>${esc(t(mismatch ? 'img.prompt.telaModeHint' : 'img.prompt.needModelHint'))}</p>
+          <p>${esc(t('img.prompt.needModelHint'))}</p>
+        </div>
+        ${renderJob()}`;
+      return;
+    }
+    if (wrongEngine) {
+      wrap.innerHTML = `
+        ${errorLine}
+        <div class="img-locked">
+          <p>${esc(t('img.prompt.telaModeHint'))}</p>
         </div>
         ${renderJob()}`;
       return;
@@ -504,14 +559,7 @@
     const isTela = model.engine === 'tela';
     wrap.innerHTML = `
       ${errorLine}
-      <div class="img-loaded">
-        <span class="dot dot-ok"></span>
-        <strong>${esc(t('img.prompt.loaded'))}:</strong> ${esc(model.name)}
-        ${engine.engineId ? `<span class="badge badge-backend">${esc(t('img.runtime.vulkan'))}</span>` : ''}
-        <div class="row-actions">
-          <button class="btn btn-danger-ghost btn-sm" id="img-unload">${esc(t('img.prompt.unload'))}</button>
-        </div>
-      </div>
+      ${loadedRowHtml(isLoaded, model, !isLoaded)}
       <label class="img-field">
         <span>${esc(t('img.prompt.title'))}</span>
         <textarea class="input img-textarea" id="img-prompt-text" rows="4"
@@ -605,8 +653,19 @@
     if (!job && engine.state !== 'loading') return '';
     const running = job && job.state === 'running';
     if (engine.state === 'loading') {
-      return `<div class="img-progress"><div class="progress"><div class="progress-fill" style="width:35%;animation:pulse 1.2s infinite"></div></div>
-        <div class="progress-label"><span>${esc(t('img.prompt.loading'))}</span><span></span></div></div>`;
+      const secs = Math.max(0, Math.round((Date.now() - (engine.startedAt || Date.now())) / 1000));
+      const phaseKey = engine.phase === 'ready' ? 'img.load.ready' : 'img.load.start';
+      const logs = (engine.logs || []).slice(-2);
+      const loadModel = engine.modelId ? loadedEntryById(engine.modelId) : null;
+      return `<div class="img-load" id="img-load">
+        <div class="img-load-head">
+          <span class="dot dot-pending"></span>
+          <strong>${esc(t('img.load.title'))}${loadModel ? ` · ${esc(loadModel.name)}` : ''}</strong>
+          <span class="muted" id="img-load-phase">${esc(t(phaseKey))} · ${secs} s</span>
+        </div>
+        <div class="progress"><div class="progress-fill" style="width:35%;animation:pulse 1.2s infinite"></div></div>
+        <div class="img-load-logs" id="img-load-logs">${logs.map((line) => esc(line)).join('<br>')}</div>
+      </div>`;
     }
     if (!job) return '';
     if (running) {
@@ -615,6 +674,8 @@
       return `<div class="img-progress" id="img-job">
         <div class="progress"><div class="progress-fill" style="width:${Number(job.percent) || 0}%"></div></div>
         <div class="progress-label"><span>${esc(label)}</span><span>${Number(job.percent) || 0} %</span></div>
+        <div class="img-progress-meta" id="img-job-meta"></div>
+        <div class="img-progress-log" id="img-job-log">${esc(job.lastLog || '')}</div>
         <div class="img-progress-actions">
           <button class="btn btn-ghost btn-sm" id="img-job-cancel">${esc(t('img.download.cancel'))}</button>
         </div></div>`;
@@ -679,12 +740,52 @@
     } catch { /* Parameter sind nicht kritisch */ }
   }
 
+  async function ensureEngineReady() {
+    const st = state.status || {};
+    const engine = st.engine || {};
+    if (engine.state === 'running' && engine.modelId) return engine.modelId;
+    const candidate = (state.loaded && !state.loaded.isComfy) ? state.loaded : firstInstalledModel();
+    if (!candidate) throw new Error(t('img.error.notReady'));
+    const started = await api().load(candidate.id);
+    state.loaded = candidate;
+    if (started && started.engineId) {
+      const prev = state.status || {};
+      state.status = {
+        ...prev,
+        engine: {
+          ...(prev.engine || {}),
+          state: 'loading',
+          engineId: started.engineId,
+          modelId: started.modelId || candidate.id,
+          startedAt: Date.now(),
+          logs: [],
+        },
+      };
+      renderPrompt();
+    }
+    const deadline = Date.now() + 900000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const next = await api().status();
+      state.status = next;
+      const eng = next.engine || {};
+      if (eng.state === 'running' && eng.modelId === candidate.id) return eng.modelId;
+      if (eng.state === 'error') throw new Error(t('img.error.load', { message: eng.error || '' }));
+    }
+    throw new Error(t('img.error.notReady'));
+  }
+
   async function generate() {
     if (!state.prompt.trim()) { toast(t('img.error.promptEmpty'), 'error'); $('#img-prompt-text')?.focus(); return; }
     const btn = $('#img-generate');
     if (btn) btn.disabled = true;
+    const idleLabel = btn ? btn.textContent : '';
     try {
       await api().saveSettings({ params: collectParams() });
+      if (!(state.status && state.status.engine && state.status.engine.state === 'running' && state.status.engine.modelId)) {
+        if (btn) btn.textContent = t('img.prompt.loading');
+        await ensureEngineReady();
+      }
       const res = await api().generate({
         prompt: state.prompt,
         negative_prompt: state.negative,
@@ -695,7 +796,8 @@
       await poll();
     } catch (error) {
       toast(t('img.error.generate', { message: errText(error) }), 'error');
-      if (btn) btn.disabled = false;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = idleLabel || t('img.prompt.generate'); }
     }
   }
 
@@ -877,11 +979,49 @@
       renderEnginesState(st);
       const job = st.job;
       const jobEl = $('#img-job');
+      const updateLoadStatus = (engine) => {
+        const card = $('#img-load');
+        if (!card) return false;
+        const secs = Math.max(0, Math.round((Date.now() - (engine.startedAt || Date.now())) / 1000));
+        const phase = card.querySelector('#img-load-phase');
+        if (phase) phase.textContent = `${esc(t(engine.phase === 'ready' ? 'img.load.ready' : 'img.load.start'))} · ${secs} s`;
+        const logs = card.querySelector('#img-load-logs');
+        if (logs) logs.innerHTML = (engine.logs || []).slice(-2).map((line) => esc(line)).join('<br>');
+        const title = card.querySelector('.img-load-head strong');
+        if (title) {
+          const loadModel = engine.modelId ? loadedEntryById(engine.modelId) : null;
+          title.textContent = t('img.load.title') + (loadModel ? ` · ${loadModel.name}` : '');
+        }
+        return true;
+      };
+      if (st.engine && st.engine.state === 'loading') {
+        if (!$('#img-load')) renderPrompt();
+        else updateLoadStatus(st.engine);
+      }
       if (job && job.state === 'running' && jobEl) {
         const fill = jobEl.querySelector('.progress-fill');
         if (fill) fill.style.width = `${Number(job.percent) || 0}%`;
         const spans = jobEl.querySelectorAll('.progress-label span');
+        if (spans[0]) spans[0].textContent = job.phase || '';
         if (spans[1]) spans[1].textContent = `${Number(job.percent) || 0} %`;
+        const meta = jobEl.querySelector('#img-job-meta');
+        if (meta) meta.textContent = job.speed ? t('img.job.speed', { n: Number(job.speed).toFixed(1) }) : '';
+        const log = jobEl.querySelector('#img-job-log');
+        if (log) log.textContent = job.lastLog || '';
+      }
+      const loadedRow = $('#img-prompt .img-loaded');
+      if (loadedRow) {
+        const { model, isLoaded } = promptModelState(st);
+        if (model) {
+          const key = `${isLoaded ? 1 : 0}:${model.id}`;
+          if (loadedRow.dataset.key !== key) {
+            const clone = document.createElement('div');
+            clone.innerHTML = loadedRowHtml(isLoaded, model, !isLoaded);
+            clone.dataset.key = key;
+            if (loadedRow.parentNode) loadedRow.parentNode.replaceChild(clone, loadedRow);
+            else loadedRow.remove();
+          }
+        }
       }
       if (job && job.state !== 'running' && state.lastJobState === 'running') {
         state.lastJobState = job.state;

@@ -13,6 +13,7 @@ const state = {
   backends: null,
   catalog: [],
   local: [],
+  localFilter: '',
   modelSources: [],
   serverConfig: null,
   serverInfo: null,
@@ -1149,14 +1150,32 @@ async function openFilePanel(repo) {
 
 /* --------------------------- Modelle: Lokal --------------------------- */
 
+// Geteilte Normalisierung: Umlaute/ß für die Suche erledigen (Möbel/Möbel, STRAßE/street)
+const normText = (v) => String(v == null ? '' : v)
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+function localMatches(m, q) {
+  if (!q) return true;
+  return [m.repo, m.file, m.quant, m.sizeLabel, m.sourceDir, m.path]
+    .some((f) => normText(f).includes(q));
+}
+
 function renderLocal() {
   const list = $('#local-list');
-  $('#local-count').textContent = state.local.length ? `(${state.local.length})` : '';
+  const q = normText(state.localFilter).trim();
+  const filtered = q ? state.local.filter((m) => localMatches(m, q)) : state.local;
+  $('#local-count').textContent = filtered.length
+    ? `(${filtered.length}${q ? '/' + state.local.length : ''})`
+    : '';
   if (!state.local.length) {
     list.innerHTML = `<div class="empty-note">${t('models.localEmpty')}</div>`;
     return;
   }
-  list.innerHTML = state.local.map((m) => `
+  if (!filtered.length) {
+    list.innerHTML = `<div class="empty-note">${esc(t('models.localNoResults', { q: state.localFilter.trim() }))}</div>`;
+    return;
+  }
+  list.innerHTML = filtered.map((m) => `
     <div class="row">
       <div class="row-main">
         <div class="row-title">${esc(m.repo)} ${backendBadgeHtml(backendDesc(m))}${m.external ? ` <span class="badge badge-neutral" title="${esc(t('models.externalTitle'))}">${esc(t('models.externalBadge'))}</span>` : ''}${m.settingsSummary ? ` <span class="badge badge-custom" title="${esc(t('ms.badgeTitle', { summary: m.settingsSummary }))}">${esc(t('ms.custom'))}</span>` : ''}</div>
@@ -2156,6 +2175,15 @@ function bindEvents() {
   });
   $('#file-panel-close').addEventListener('click', () => $('#file-panel').classList.add('is-hidden'));
 
+  // Filter in der Installierten-Ansicht
+  const localFilter = $('#local-filter');
+  if (localFilter) {
+    localFilter.addEventListener('input', () => {
+      state.localFilter = localFilter.value;
+      renderLocal();
+    });
+  }
+
   // Delegierte Klicks
   document.addEventListener('click', async (e) => {
     const a = e.target.closest('[data-ext]');
@@ -2341,6 +2369,15 @@ function bindEvents() {
   // Fortschritts-Events
   bridge.on('download:progress', (p) => {
     if (!p || !p.downloadId) return;
+    // Globaler Indikator: Ring + % bleibt sichtbar, egal in welchem Tab.
+    Downloads.add(p.downloadId, {
+      kind: 'model',
+      label: p.file || p.repo || t('models.download'),
+      state: p.phase === 'done' ? 'done' : p.phase === 'error' ? 'error' : 'running',
+      percent: p.percent,
+      doneBytes: p.doneBytes,
+      totalBytes: p.totalBytes,
+    });
     const prev = state.downloads.get(p.downloadId) || {};
     state.downloads.set(p.downloadId, { ...prev, ...p });
     if (p.phase === 'done') {
@@ -2367,6 +2404,31 @@ function bindEvents() {
     if (!p || !p.backend) return;
     state.backendInstalls.set(p.backend, p);
     if (state.view === 'setup') renderSetup();
+    if (p.phase === 'download' || p.phase === 'done') {
+      Downloads.add('backend:' + p.backend, {
+        kind: 'backend',
+        label: t('download.hub.backend'),
+        state: p.phase === 'done' ? 'done' : 'running',
+        percent: p.percent,
+        doneBytes: p.doneBytes,
+        totalBytes: p.totalBytes,
+      });
+    } else if (p.phase === 'extract') {
+      Downloads.remove('backend:' + p.backend);
+    }
+  });
+
+  bridge.on('images:download:progress', (d) => {
+    if (!d) { Downloads.remove('images'); return; }
+    const terminal = d.state === 'done' || d.state === 'error' || d.state === 'cancelled';
+    Downloads.add('images', {
+      kind: 'image',
+      label: d.file || (d.kind === 'engine' ? t('download.hub.engine') : t('download.hub.imageModel')),
+      state: terminal ? d.state : 'running',
+      percent: d.percent,
+      doneBytes: d.doneBytes,
+      totalBytes: d.totalBytes,
+    });
   });
 
   bridge.on('update:available', (info) => {
@@ -2375,6 +2437,14 @@ function bindEvents() {
 
   bridge.on('update:progress', (p) => {
     if (!p) return;
+    Downloads.add('update', {
+      kind: 'update',
+      label: t('download.hub.update'),
+      state: p.percent >= 100 ? 'done' : 'running',
+      percent: p.percent,
+      doneBytes: p.doneBytes,
+      totalBytes: p.totalBytes,
+    });
     const fill = $('#update-progress-fill');
     if (!fill) return;
     const pct = Math.max(0, Math.min(100, p.percent || 0));
@@ -2658,6 +2728,7 @@ function shortBackendLabel(id) {
 /* --------------------------- Init --------------------------- */
 
 async function init() {
+  Downloads.mount();
   renderAttachBar();
   bindEvents();
   try {

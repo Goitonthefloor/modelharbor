@@ -124,7 +124,7 @@ async function comfyCheckpoints(url) {
   }
 }
 
-function createImageService({ dataDir, getSettings, saveSettings, scanHardware, nativeImage }) {
+function createImageService({ dataDir, getSettings, saveSettings, scanHardware, nativeImage, onDownload }) {
   const state = {
     engine: {
       state: 'stopped',
@@ -211,8 +211,26 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
     return (entry.logs || []).slice(-40);
   }
 
+  function jobActivity() {
+    const logs = String(state.engine && state.engine.logs || [])
+      .split('\n')
+      .map((line) => String(line || '').replace(/\r/g, ' ').trim())
+      .filter(Boolean);
+    const lastLog = logs.length ? logs[logs.length - 1].slice(0, 400) : null;
+    let speed = null;
+    for (let index = logs.length - 1; index >= 0; index -= 1) {
+      const match = String(logs[index]).match(/([\d.,]+)\s*it\/s/);
+      if (match) {
+        const value = Number(match[1].replace(',', '.'));
+        if (Number.isFinite(value) && value > 0) { speed = value; break; }
+      }
+    }
+    return { speed, lastLog };
+  }
+
   function publicJob(job) {
     if (!job) return null;
+    const activity = jobActivity();
     return {
       id: job.id,
       state: job.state,
@@ -227,6 +245,8 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       error: job.error || null,
       modelId: job.modelId,
       engineId: job.engineId,
+      speed: activity.speed,
+      lastLog: activity.lastLog,
       prompt: String(job.prompt || '').slice(0, 500),
       files: (job.files || []).map((file) => ({
         id: file.id, file: file.file, width: file.width, height: file.height, seed: file.seed,
@@ -244,6 +264,8 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       phase: entry.phase || null,
       received: entry.received || 0,
       total: entry.total || null,
+      doneBytes: entry.doneBytes != null ? entry.doneBytes : (entry.received || 0),
+      totalBytes: entry.totalBytes != null ? entry.totalBytes : (entry.total || null),
       percent: Math.round(entry.percent || 0),
       filesDone: entry.filesDone || 0,
       filesTotal: entry.filesTotal || 0,
@@ -251,6 +273,18 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       error: entry.error || null,
       startedAt: entry.startedAt || null,
     };
+  }
+
+  // Globaler Fortschritts-Hinweis für den Download-Indikator (Ring + %).
+  // Throttled, damit pro Chunk kein IPC-Paket rausgeht; Abschluss immer sofort.
+  let lastDownloadNotify = 0;
+  function notifyDownload(force) {
+    const now = Date.now();
+    if (!force && now - lastDownloadNotify < 150) return;
+    lastDownloadNotify = now;
+    if (typeof onDownload === 'function') {
+      try { onDownload(publicDownload(state.download)); } catch { /* Notifier kippt den Download nicht */ }
+    }
   }
 
   function status() {
@@ -264,6 +298,7 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
         url: state.engine.url,
         error: state.engine.error,
         startedAt: state.engine.startedAt,
+        phase: state.engine.phase || null,
         logs: engineLogs(state.engine),
       },
       job: publicJob(state.job),
@@ -536,6 +571,7 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
     state.engine = {
       state: 'loading', engineId: 'sd-cpp', modelId, modelName: entry.name,
       port, url: 'http://127.0.0.1:' + port, error: null, logs: [], startedAt: Date.now(), child,
+      phase: 'start',
     };
     attachLogs(child);
     child.once('error', (error) => {
@@ -556,6 +592,7 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       await waitHttp(state.engine.url + '/sdapi/v1/options', 15 * 60 * 1000, () => state.engine.child === child);
       if (state.engine.child === child && state.engine.state === 'loading') {
         state.engine.state = 'running';
+        state.engine.phase = 'ready';
       }
       await saveImageSettings({
         engineId: 'sd-cpp',
@@ -602,6 +639,21 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
 
     const entry = logic.model(id);
     if (!entry) throw new Error(i18n.t('img.error.modelUnknown', { id }));
+    if (entry.engine === 'tela') {
+      const installed = await dl.listInstalledEngines(cfg.paths.backendsDir);
+      const manifest = installed.find((item) => item.id === 'tela');
+      if (!manifest) throw new Error(i18n.t('img.error.engineMissing', { id: 'tela' }));
+      const dir = path.join(cfg.paths.modelsDir, id);
+      let stat = null;
+      try { stat = await fsp.stat(dir); } catch { stat = null; }
+      if (!stat || !stat.isDirectory()) throw new Error(i18n.t('img.error.modelMissing', { id: entry.name }));
+      state.engine = {
+        state: 'running', engineId: 'tela', modelId: id, modelName: entry.name,
+        port: null, url: null, error: null, logs: [], startedAt: Date.now(), child: null, phase: 'ready',
+      };
+      await saveImageSettings({ engineId: 'tela', modelId: id, workflowId: logic.recommendedWorkflow(id, hw) });
+      return { starting: false, engineId: 'tela', modelId: id };
+    }
     if (entry.engine === 'ncnn-h3') {
       const installed = await dl.listInstalledEngines(cfg.paths.backendsDir);
       const manifest = installed.find((item) => item.id === 'ncnn-h3');
@@ -1209,20 +1261,26 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       controller: new AbortController(),
     };
     state.download = entry;
+    notifyDownload();
     (async () => {
       try {
         await dl.installEngine({
           engineId,
           backendsDir: cfg.paths.backendsDir,
           signal: entry.controller.signal,
-          onProgress: (progress) => Object.assign(entry, progress),
+          onProgress: (progress) => {
+            Object.assign(entry, progress);
+            notifyDownload();
+          },
         });
         entry.state = 'done';
         entry.phase = 'done';
         entry.percent = 100;
+        notifyDownload(true);
       } catch (error) {
         entry.state = entry.controller.signal.aborted ? 'cancelled' : 'error';
         entry.error = error.message;
+        notifyDownload(true);
       }
     })();
     return { started: true, engineId };
@@ -1264,21 +1322,26 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
       controller: new AbortController(),
     };
     state.download = entry;
+    notifyDownload();
     (async () => {
       try {
         await dl.downloadModel({
           modelId,
           modelsDir: cfg.paths.modelsDir,
           signal: entry.controller.signal,
-          onProgress: (progress) => Object.assign(entry, progress,
-            { kind: 'model', modelId }),
+          onProgress: (progress) => {
+            Object.assign(entry, progress, { kind: 'model', modelId });
+            notifyDownload();
+          },
         });
         entry.state = 'done';
         entry.phase = 'done';
         entry.percent = 100;
+        notifyDownload(true);
       } catch (error) {
         entry.state = entry.controller.signal.aborted ? 'cancelled' : 'error';
         entry.error = error.message;
+        notifyDownload(true);
       }
     })();
     return { started: true, modelId };
@@ -1299,6 +1362,7 @@ function createImageService({ dataDir, getSettings, saveSettings, scanHardware, 
     if (!entry || entry.state !== 'running') return { cancelled: false };
     try { entry.controller.abort(); } catch { /* ignore */ }
     entry.state = 'cancelled';
+    notifyDownload(true);
     return { cancelled: true };
   }
 

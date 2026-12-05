@@ -677,6 +677,7 @@ if (!gotLock) {
       saveSettings,
       scanHardware: () => scanHardwareCached(),
       nativeImage,
+      onDownload: (download) => send('images:download:progress', download),
     });
     // Nach einem Absturz können llama-server-Prozesse liegenbleiben
     server.cleanupOrphans(settings.backendsDir).catch(() => {});
