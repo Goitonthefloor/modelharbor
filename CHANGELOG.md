@@ -2,6 +2,30 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.13] - 2026-12-05
+
+### Added — Download-Ring überall + Filter in der Installierten-Ansicht
+
+- **Einheitlicher Download-Hub** (`ui/downloads.js`): Modelle, Komponenten, Tela-Backends
+  und Bilder-Downloads laufen über einen zentralen Zustand. Überall im Programm erscheint
+  derselbe **Ring, der sich mit dem Prozent füllt**, nebenbei die Prozentzahl, der
+  Datei-/Komponentenfortschritt und der Status. Der Ring ist unten rechts dauerhaft
+  sichtbar und öffnet ein Popover mit allen aktiven Downloads.
+- **Bilder-Tab:** Der Download-Fortschritt kommt über ein neues IPC-Event
+  (`images:download:progress`, throttled auf 150 ms, Abschluss sofort) und enthält
+  zusätzlich `speed` und die letzte Log-Zeile des Laufs.
+- **Filter in der Installierten-Ansicht:** Ein Eingabefeld filtert nach Repo, Datei,
+  Quant, Größe, Quellordner und Pfad; der Zähler zeigt `(1/4)` und ohne Treffer
+  „Keine Treffer für …“.
+
+### Tests
+
+- `test/downloads.test.js` (neu): Hub-Zustand, Prozent-Berechnung (Clamp/Format),
+  Event-Abbildung.
+- `test/image-logic.test.js`: Download-Progress-Abbildung inkl. Bytes/Dateien.
+- `npm test`: 308/308. `scripts/ui-smoke.py`: 78/78 inkl. Filter nach Datei/Quant,
+  Zähler, Leerzustand und Reset.
+
 ## [2.0.12] - 2026-12-05
 
 ### Added — Bilder-Tab: Tela-Video und klassische Bildgenerierung
