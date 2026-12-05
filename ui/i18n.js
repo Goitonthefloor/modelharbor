@@ -974,6 +974,11 @@
       de: 'Keine Treffer für „{q}“.',
       en: 'No matches for “{q}”.',
     },
+    'models.catalogFilter': { de: 'Katalog filtern …', en: 'Filter catalog …' },
+    'models.catalogNoResults': {
+      de: 'Keine Treffer für „{q}“ im Katalog.',
+      en: 'No matches for “{q}” in the catalog.',
+    },
     'models.deleteTitle': { de: 'Modell wirklich löschen?', en: 'Really delete this model?' },
 
     /* ----------------------------- Setup ----------------------------- */

@@ -14,6 +14,7 @@ const state = {
   catalog: [],
   local: [],
   localFilter: '',
+  catalogFilter: '',
   modelSources: [],
   serverConfig: null,
   serverInfo: null,
@@ -1055,11 +1056,20 @@ function applyProgress(container, p) {
 
 function renderCatalog() {
   const grid = $('#catalog-grid');
+  const count = $('#catalog-count');
   if (!state.catalog.length) {
+    if (count) count.textContent = '';
     grid.innerHTML = `<div class="empty-note">${esc(t('models.catalogLoading'))}</div>`;
     return;
   }
-  grid.innerHTML = state.catalog.map(modelCard).join('');
+  const q = normText(state.catalogFilter).trim();
+  const filtered = q ? state.catalog.filter((m) => modelMatches(m, q)) : state.catalog;
+  if (count) count.textContent = `${filtered.length}/${state.catalog.length}`;
+  if (!filtered.length) {
+    grid.innerHTML = `<div class="empty-note">${esc(t('models.catalogNoResults', { q: state.catalogFilter.trim() }))}</div>`;
+    return;
+  }
+  grid.innerHTML = filtered.map(modelCard).join('');
 }
 
 async function refreshCatalog() {
@@ -1154,16 +1164,22 @@ async function openFilePanel(repo) {
 const normText = (v) => String(v == null ? '' : v)
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-function localMatches(m, q) {
+// Geteilte Felder fuer Lokal- und Katalog-Eintraege
+function modelFields(m) {
+  if (typeof m.file === 'string') return [m.repo, m.file, m.quant, m.sizeLabel, m.sourceDir, m.path];
+  return [m.repo, m.name, m.params, m.family, m.tag, m.quant,
+            m.file && m.file.quant, m.sizeLabel, m.blurb];
+}
+
+function modelMatches(m, q) {
   if (!q) return true;
-  return [m.repo, m.file, m.quant, m.sizeLabel, m.sourceDir, m.path]
-    .some((f) => normText(f).includes(q));
+  return modelFields(m).some((f) => normText(f).includes(q));
 }
 
 function renderLocal() {
   const list = $('#local-list');
   const q = normText(state.localFilter).trim();
-  const filtered = q ? state.local.filter((m) => localMatches(m, q)) : state.local;
+  const filtered = q ? state.local.filter((m) => modelMatches(m, q)) : state.local;
   $('#local-count').textContent = filtered.length
     ? `(${filtered.length}${q ? '/' + state.local.length : ''})`
     : '';
@@ -2181,6 +2197,14 @@ function bindEvents() {
     localFilter.addEventListener('input', () => {
       state.localFilter = localFilter.value;
       renderLocal();
+    });
+  }
+  // Filter im Katalog
+  const catalogFilter = $('#catalog-filter');
+  if (catalogFilter) {
+    catalogFilter.addEventListener('input', () => {
+      state.catalogFilter = catalogFilter.value;
+      renderCatalog();
     });
   }
 

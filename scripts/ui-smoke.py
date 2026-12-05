@@ -471,7 +471,7 @@ with sync_playwright() as p:
       input.dispatchEvent(new Event('input'));
       const qwen = rows();
       const countFiltered = document.querySelector('#local-count').textContent;
-      input.value = 'q5_k_m';
+      input.value = 'q5';
       input.dispatchEvent(new Event('input'));
       const q5 = rows();
       input.value = 'does-not-exist';
@@ -492,6 +492,47 @@ with sync_playwright() as p:
           and filt["allCount"] == 4 and filt["countAll"] == "(4)"
           and "Keine Treffer" in filt["noneText"] and filt["noneCount"] == "",
           json.dumps(filt, ensure_ascii=False))
+
+    # Filter im Katalog
+    cat = page.evaluate("""async () => {
+      window.api.models.catalog = async () => ([
+        { repo: 'Qwen/Qwen3-8B-GGUF', name: 'Qwen3 8B', params: '8B', family: 'Qwen',
+          file: { quant: 'Q4_K_M' }, sizeLabel: '4.7 GB', blurb: 'Allzweck-Modell',
+          fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt' } },
+        { repo: 'meta-llama/Llama-3.1-8B-GGUF', name: 'Llama 3.1 8B', params: '8B', family: 'Llama',
+          file: { quant: 'Q5_K_M' }, sizeLabel: '5.0 GB', blurb: 'Chat',
+          fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt' } },
+        { repo: 'TheBloke/whisper-large-v3-GGUF', name: 'Whisper Large v3', params: '1.5B', family: 'Whisper',
+          file: { quant: 'Q5_K_M' }, sizeLabel: '3.0 GB', blurb: 'Speech-to-Text',
+          fit: { verdict: 'gpu', label: 'GPU', detail: 'Passt' } },
+        { repo: 'HuggingFaceTB/SmolVLM-500M-Instruct', name: 'SmolVLM 500M', params: '0.5B', family: 'SmolVLM',
+          file: { quant: 'Q4_0' }, sizeLabel: '1.0 GB', blurb: 'Bilder verstehen', fit: {} },
+      ]);
+      state.catalogFilter = '';
+      state.catalog = [];
+      await refreshCatalog();
+      const input = document.querySelector('#catalog-filter');
+      const cards = () => document.querySelectorAll('#catalog-grid .card').length;
+      input.value = 'qwen';
+      input.dispatchEvent(new Event('input'));
+      const qwen = cards();
+      const countFiltered = document.querySelector('#catalog-count').textContent;
+      input.value = 'q5';
+      input.dispatchEvent(new Event('input'));
+      const q5 = cards();
+      input.value = 'does-not-exist';
+      input.dispatchEvent(new Event('input'));
+      const none = { text: document.querySelector('#catalog-grid').textContent, count: document.querySelector('#catalog-count').textContent };
+      input.value = '';
+      input.dispatchEvent(new Event('input'));
+      return { qwenCount: qwen, q5Count: q5, countFiltered: countFiltered, noneText: none.text, noneCount: none.count,
+        allCount: cards(), countAll: document.querySelector('#catalog-count').textContent };
+    }""")
+    check("Katalog: Filter nach Repo/Quant, Zaehler und Leerzustand",
+          cat["qwenCount"] == 1 and cat["q5Count"] == 2 and cat["allCount"] == 4
+          and cat["countFiltered"] == "1/4" and cat["countAll"] == "4/4"
+          and "Keine Treffer" in cat["noneText"] and cat["noneCount"] == "0/4",
+          json.dumps(cat, ensure_ascii=False))
 
     # Feature: Agent-View (Mini-Agent / Computer-Nutzung) rendert Hinweise + Hardware-Empfehlung
     page.evaluate("setView('agent')")
