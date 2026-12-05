@@ -139,12 +139,12 @@ The ready-made packages live in `dist/`:
 
 | Platform | File | Status |
 |---|---|---|
-| Windows 10/11 (x64) | `dist/ModelHarbor Setup 2.0.13.exe` | built with `npm run dist:win` (Wine cross-build, unsigned) |
-| Linux (x64) | `dist/ModelHarbor-2.0.13.AppImage` | built, start-tested |
+| Windows 10/11 (x64) | `dist/ModelHarbor Setup 2.0.14.exe` | built with `npm run dist:win` (Wine cross-build, unsigned) |
+| Linux (x64) | `dist/ModelHarbor-2.0.14.AppImage` | built, start-tested |
 | macOS (Apple Silicon / Intel) | `ModelHarbor-<version>-arm64.dmg` / `-x64.dmg` | build with `npm run dist:mac` (on a Mac) |
 
 Both current packages are attached to the [GitHub release](https://github.com/Goitonthefloor/modelharbor/releases/latest)
-as `ModelHarbor-2.0.13.AppImage` and `ModelHarbor-Setup-2.0.13.exe`.
+as `ModelHarbor-2.0.14.AppImage` and `ModelHarbor-Setup-2.0.14.exe`.
 
 On first start the app walks you through the setup: check hardware, install a backend,
 pick a model.

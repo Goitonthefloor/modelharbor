@@ -2,6 +2,16 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.14] - 2026-12-05
+
+### Added — Filter auch im Katalog
+
+- Der Katalog-Tab hat jetzt ein eigenes Suchfeld: Es filtert nach Repo, Name,
+  Modellfamilie, Quant, Größe und Beschreibung. Der Zähler zeigt `1/4`
+  (Treffer/Gesamt), und ohne Treffer „Keine Treffer für … im Katalog.“.
+- Suche und Anzeige teilen sich die Normalisierung (Umlaute/ß, Groß-/Kleinschreibung),
+  damit Katalog und Installierte-Ansicht identisch suchen.
+
 ## [2.0.13] - 2026-12-05
 
 ### Added — Download-Ring überall + Filter in der Installierten-Ansicht
