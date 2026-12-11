@@ -9,7 +9,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod benchmarks;
 pub mod gguf;
+pub mod integrity;
 pub mod kv;
+pub mod paths;
 pub mod presets;
 pub mod server_config;
 pub mod settings;
