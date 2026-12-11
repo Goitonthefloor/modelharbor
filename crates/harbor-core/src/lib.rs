@@ -7,9 +7,11 @@
 /// Crate version, exposed for the scaffold binaries and later phases.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod archive;
 pub mod backends;
 pub mod benchmarks;
 pub mod catalog;
+pub mod delete;
 pub mod download;
 pub mod gguf;
 pub mod hardware;
