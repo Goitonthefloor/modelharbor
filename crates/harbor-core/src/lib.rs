@@ -16,6 +16,7 @@ pub mod download;
 pub mod gguf;
 pub mod hardware;
 pub mod hf;
+pub mod image_download;
 pub mod image_logic;
 pub mod integrity;
 pub mod kv;

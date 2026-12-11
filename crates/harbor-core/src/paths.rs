@@ -62,7 +62,11 @@ impl From<io::Error> for PathError {
 /// (weil lexikalische Auflösung über Symlinks hinweg falsch sein kann). Genau
 /// die Node-Semantik braucht aber die lexikalische Auflösung, sonst würde
 /// `/modelle/../../etc/passwd` als "innerhalb" durchgehen.
-fn resolve(path: &Path) -> Result<PathBuf, PathError> {
+///
+/// Öffentlich, weil Aufrufer wie `deleteModelFiles` `path.resolve(root, name)`
+/// nachbilden und dabei "ist die Wurzel" von "liegt darunter" unterscheiden
+/// müssen.
+pub fn resolve(path: &Path) -> Result<PathBuf, PathError> {
     use std::path::Component;
     let absolute = std::path::absolute(path)?;
     let mut out = PathBuf::new();
