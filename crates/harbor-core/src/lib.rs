@@ -15,6 +15,7 @@ pub mod delete;
 pub mod download;
 pub mod gguf;
 pub mod hardware;
+pub mod hf;
 pub mod integrity;
 pub mod kv;
 pub mod library;

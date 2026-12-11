@@ -1365,6 +1365,7 @@ pub fn onnx_tags(tags: &[String]) -> Vec<String> {
 
 /// Roh-Treffer der HF-Suche (`GET /api/models?search=…`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HfModelSummary {
     #[serde(default)]
     pub id: String,
