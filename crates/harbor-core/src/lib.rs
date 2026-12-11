@@ -11,6 +11,7 @@ pub mod benchmarks;
 pub mod gguf;
 pub mod integrity;
 pub mod kv;
+pub mod model_settings;
 pub mod paths;
 pub mod presets;
 pub mod server_config;

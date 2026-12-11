@@ -147,7 +147,8 @@ pub fn parse_version(raw: Option<&str>) -> Option<Version> {
     let mut prerelease = String::new();
     if s.as_bytes().get(pos) == Some(&b'-') {
         let mut end = pos + 1;
-        while end < s.len() && (s.as_bytes()[end].is_ascii_alphanumeric() || s.as_bytes()[end] == b'.')
+        while end < s.len()
+            && (s.as_bytes()[end].is_ascii_alphanumeric() || s.as_bytes()[end] == b'.')
         {
             end += 1;
         }
@@ -452,9 +453,7 @@ pub async fn download_file(
         }
     }
 
-    let client = Client::builder()
-        .user_agent("ModelHarbor")
-        .build()?;
+    let client = Client::builder().user_agent("ModelHarbor").build()?;
     let res = client.get(url).send().await?;
     if !res.status().is_success() {
         return Err(UpdaterError::DownloadFailed(res.status().as_u16()));
@@ -560,9 +559,7 @@ mod tests {
 
     /// Lokaler HTTP-Server: beantwortet jeden Request über `handler(pfad)`.
     /// Es geht kein Netzwerkaufruf nach außen.
-    async fn serve(
-        handler: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static,
-    ) -> String {
+    async fn serve(handler: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handler = Arc::new(handler);
@@ -733,7 +730,8 @@ mod tests {
             ("darwin", "ModelHarbor-2.0.0-arm64.dmg"),
         ];
         for (platform, want) in matrix {
-            let hit = pick_asset(&assets, platform).unwrap_or_else(|| panic!("{platform} hat kein Asset"));
+            let hit = pick_asset(&assets, platform)
+                .unwrap_or_else(|| panic!("{platform} hat kein Asset"));
             assert_eq!(hit.name, want, "{platform} -> {want}");
         }
     }
@@ -741,7 +739,10 @@ mod tests {
     #[test]
     fn only_the_nsis_installer_counts_as_windows_package() {
         let nur_helfer = vec![asset("helper.exe")];
-        assert!(pick_asset(&nur_helfer, "win32").is_none(), "helper.exe ist kein Installer");
+        assert!(
+            pick_asset(&nur_helfer, "win32").is_none(),
+            "helper.exe ist kein Installer"
+        );
         let mit_beidem = vec![asset("helper.exe"), asset("ModelHarbor-Setup-2.0.0.exe")];
         assert_eq!(
             pick_asset(&mit_beidem, "win32").map(|a| a.name.as_str()),
@@ -794,7 +795,9 @@ mod tests {
             )],
         );
         let base = serve(move |_| (200, json.clone())).await;
-        let r = check_for_update(cfg(&base), "1.8.0", "linux").await.unwrap();
+        let r = check_for_update(cfg(&base), "1.8.0", "linux")
+            .await
+            .unwrap();
         assert!(r.update_available);
         assert_eq!(r.reason, "newer");
         assert_eq!(r.latest.unwrap().tag, "2.0");
@@ -815,7 +818,11 @@ mod tests {
         );
         let base = serve(move |_| (200, json.clone())).await;
         let rel = fetch_latest_release(cfg(&base)).await.unwrap().unwrap();
-        assert_eq!(rel.assets[0].sha256.as_deref(), Some(digest.as_str()), "Präfix \"sha256:\" wird entfernt");
+        assert_eq!(
+            rel.assets[0].sha256.as_deref(),
+            Some(digest.as_str()),
+            "Präfix \"sha256:\" wird entfernt"
+        );
     }
 
     #[tokio::test]
@@ -864,10 +871,17 @@ mod tests {
         .await
         .unwrap_err();
         let text = format!("{err} {}", err.code()).to_lowercase();
-        assert!(text.contains("prüfsumme") || text.contains("checksum"), "{text}");
+        assert!(
+            text.contains("prüfsumme") || text.contains("checksum"),
+            "{text}"
+        );
         assert!(!bad_dest.exists(), "manipulierte Datei bleibt nicht liegen");
         assert!(
-            !events.lock().unwrap().iter().any(|e| e.phase == Phase::Done),
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.phase == Phase::Done),
             "kein Erfolgsevent"
         );
     }
@@ -876,11 +890,19 @@ mod tests {
     async fn download_without_digest_is_rejected_fail_closed() {
         let base = serve(|_| (200, b"ohne-digest".to_vec())).await;
         let dest = tempdir().join("ohne.exe");
-        let err = download_file(&format!("{base}/ohne.exe"), &dest, DownloadOptions::default(), |_| {})
-            .await
-            .unwrap_err();
+        let err = download_file(
+            &format!("{base}/ohne.exe"),
+            &dest,
+            DownloadOptions::default(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         let text = format!("{err} {}", err.code()).to_lowercase();
-        assert!(text.contains("prüfsumme") || text.contains("checksum"), "{text}");
+        assert!(
+            text.contains("prüfsumme") || text.contains("checksum"),
+            "{text}"
+        );
         assert!(!dest.exists());
     }
 
@@ -966,7 +988,10 @@ mod tests {
             .await
             .unwrap_err();
         let text = format!("{err} {}", err.code()).to_lowercase();
-        assert!(text.contains("prüfsumme") || text.contains("checksum"), "{text}");
+        assert!(
+            text.contains("prüfsumme") || text.contains("checksum"),
+            "{text}"
+        );
         assert!(!dest.exists(), "manipulierte Datei bleibt nicht liegen");
     }
 
