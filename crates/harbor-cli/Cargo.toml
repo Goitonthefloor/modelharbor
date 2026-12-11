@@ -1,0 +1,10 @@
+[package]
+name = "harbor-cli"
+description = "ModelHarbor headless CLI and web mode."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+harbor-core = { path = "../harbor-core" }

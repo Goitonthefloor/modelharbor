@@ -1,0 +1,16 @@
+//! harbor-core — ModelHarbor core domain logic.
+//!
+//! Phase 0 scaffold: the crate is intentionally empty.
+//! Domain modules (settings, catalog, download, runtime, hardware, …)
+//! land in Phase 1+ per `.hermes/plans/2026-12-10_rust-rebuild.md`.
+
+/// Crate version, exposed for the scaffold binaries and later phases.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scaffold_compiles() {
+        assert!(!super::VERSION.is_empty());
+    }
+}

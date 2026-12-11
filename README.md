@@ -293,6 +293,14 @@ driver.
 **Apple Silicon**: Metal is active automatically. With unified memory the VRAM figure shown is
 only an estimate.
 
+## Rust rebuild (in Arbeit)
+
+ModelHarbor wird ab der Version 3.0 vollständig in Rust neu gebaut: ein natives
+Binary pro Plattform, kein Electron, kein Node im Userspace. Alle sicherheitskritischen
+Pfade (Download, Entpacken, Löschen, Pfad-Zugriff) laufen dann als speichersicherer
+Code mit portierten Regressionstests. Die bestehende Electron-Version (2.x) bleibt
+bis zum Cutover unverändert nutzbar. Details im [CHANGELOG](CHANGELOG.md).
+
 ## Feedback wanted
 
 So far ModelHarbor runs on my own machines. Hardware detection and backend selection are

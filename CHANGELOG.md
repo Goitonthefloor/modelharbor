@@ -2,6 +2,16 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [3.0.0] - in Arbeit (Unreleased)
+
+### Changed — Rust-Rebuild
+
+- ModelHarbor wird vollständig in Rust neu gebaut (Branch `feat/rust-rebuild`):
+  natives Binary pro Plattform, kein Electron, kein Node im Userspace.
+- Phase 0 ist abgeschlossen: Cargo-Workspace (`harbor-core`, `harbor-cli`,
+  `harbor-app`), Toolchain-Pinning und CI (fmt/clippy/test auf Ubuntu + Windows).
+- Die Electron-Version 2.x bleibt bis zum Cutover unverändert nutzbar.
+
 ## [2.0.14] - 2026-12-05
 
 ### Added — Filter auch im Katalog

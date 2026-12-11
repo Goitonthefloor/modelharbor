@@ -1,0 +1,6 @@
+# Rust toolchain for the ModelHarbor rebuild (Phase 0+).
+# Pinned to a stable minor; bump deliberately, not automatically.
+[toolchain]
+channel = "1.97"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

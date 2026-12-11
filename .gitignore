@@ -7,5 +7,9 @@ Thumbs.db
 
 __pycache__/
 
+# Rust build artifacts (cargo workspace: crates/harbor-core, harbor-cli, harbor-app)
+/target/
+**/*.rs.bk
+
 # local tooling state (not app code)
 .hermes/
