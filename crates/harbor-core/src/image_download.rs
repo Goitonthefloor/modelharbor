@@ -1,9 +1,16 @@
 //! Plan, Streaming und Löschen für Bildmodelle.
 //!
-//! Port von `electron/image-download.js`, Gruppe 1: `hfFiles`,
-//! `modelFilePlan`, `isModelInstalled`, `downloadStream`, `downloadModel` und
-//! `deleteModelFiles`. Engine-Install (`installEngine`) und Galerie
-//! (`galleryList` …) bleiben eigene Slices.
+//! Port von `electron/image-download.js`: Gruppe 1 (`hfFiles`,
+//! `modelFilePlan`, `isModelInstalled`, `downloadStream`, `downloadModel`,
+//! `deleteModelFiles`), Gruppe 2 (`engineRelease`, `findEngineBinary`,
+//! `installEngine`, `listInstalledEngines`, `removeEngine`) und Gruppe 3
+//! (Galerie: `galleryList`, `galleryVersion`, `saveMedia`, `saveImage`,
+//! `imagePath`, `imageFull`, `deleteImage`).
+//!
+//! **Nicht portiert:** `imageData` — erzeugt mit Electron-`nativeImage` ein
+//! Thumbnail (Resize auf 420 px, `toPNG().toString('base64')`) und bleibt damit
+//! an die Electron-Laufzeit gebunden. `diskFreeGB` gehört ebenfalls nicht zu
+//! diesem Slice (Host-Statistik, kein Galerie-Verhalten).
 //!
 //! Semantik wie im JS-Original:
 //!
@@ -24,11 +31,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::benchmarks;
 use crate::download::{self, hf_resolve_url, part_path, DownloadError, Outcome};
@@ -1151,6 +1160,468 @@ pub fn remove_engine(backends_dir: &Path, engine_id: &str) -> Result<(), EngineE
     }
 }
 
+/* ------------------------------- Galerie ------------------------------- */
+
+/// Obergrenze für ein Bild — im JS `MAX_IMAGE_BYTES = 40 * 1024 * 1024`.
+pub const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
+
+/// Obergrenze für ein Video — im JS `MAX_VIDEO_BYTES = 250 * 1024 * 1024`.
+pub const MAX_VIDEO_BYTES: u64 = 250 * 1024 * 1024;
+
+/// Endungen, die als Medium gelten — im JS `IMAGE_EXT`.
+pub const IMAGE_EXT: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".mp4"];
+
+/// Voreinstellung der Galerie-Liste — im JS `galleryList(imagesDir, limit = 24)`.
+pub const GALLERY_LIMIT: usize = 24;
+
+/// Fehler der Galerie-Funktionen. `code()` liefert den i18n-Schlüssel, den die
+/// UI-Schicht übersetzt.
+#[derive(Debug)]
+pub enum GalleryError {
+    /// ID erfüllt nicht das Bilder-Muster (Pfad-Guard, fail closed).
+    InvalidPath,
+    /// Kein Medium mit dieser ID im Galerie-Ordner.
+    ImageMissing { id: String },
+    /// Datei oder Medium überschreitet die Grenze für Bild bzw. Video.
+    ImageTooBig,
+    /// Galerie-Ordner oder Datei nicht lesbar/schreibbar.
+    Io(io::Error),
+}
+
+impl GalleryError {
+    /// i18n-Schlüssel für die Oberfläche.
+    pub fn code(&self) -> &'static str {
+        match self {
+            GalleryError::InvalidPath => "error.invalidPath",
+            GalleryError::ImageMissing { .. } => "img.error.imageMissing",
+            GalleryError::ImageTooBig => "img.error.imageTooBig",
+            GalleryError::Io(_) => "error.io",
+        }
+    }
+
+    /// Parameter für die Übersetzung; nur die, die der Schlüssel verlangt.
+    pub fn params(&self) -> Option<Value> {
+        match self {
+            GalleryError::ImageMissing { id } => Some(json!({ "id": id })),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GalleryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GalleryError::InvalidPath => f.write_str("ungültige Bilder-ID"),
+            GalleryError::ImageMissing { id } => write!(f, "Bild {id} fehlt"),
+            GalleryError::ImageTooBig => f.write_str("Datei ist zu groß"),
+            GalleryError::Io(err) => write!(f, "Dateizugriff fehlgeschlagen: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for GalleryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            GalleryError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for GalleryError {
+    fn from(err: io::Error) -> Self {
+        GalleryError::Io(err)
+    }
+}
+
+/// Ein Medium der Galerie in der Form, die `galleryList` an die UI gibt.
+/// Feldreihenfolge und Defaults entsprechen dem Objektliteral im JS.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryItem {
+    pub id: String,
+    pub file: String,
+    pub ext: String,
+    pub bytes: u64,
+    /// Dateizeit in Millisekunden seit der Epoche (`stat.mtimeMs` im JS).
+    /// Ganze Werte werden ohne `.0` geschrieben (JS gibt `1700000000123` aus).
+    #[serde(serialize_with = "number")]
+    pub mtime: f64,
+    pub created_at: String,
+    pub prompt: String,
+    pub negative: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub engine_id: String,
+    pub seed: Option<Value>,
+    pub steps: Option<Value>,
+    pub cfg: Option<Value>,
+    pub width: Option<Value>,
+    pub height: Option<Value>,
+    pub kind: String,
+    pub elapsed_ms: Option<Value>,
+    pub frames: Option<Value>,
+}
+
+/// Rückgabe von [`save_media`] / [`save_image`] (`saveMedia` im JS).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedMedia {
+    pub id: String,
+    pub file: String,
+    pub ext: String,
+    pub bytes: u64,
+    pub width: Option<Value>,
+    pub height: Option<Value>,
+    pub seed: Option<Value>,
+}
+
+/// Rückgabe von [`image_full`] (`{ id, mime, bytes, data }` im JS).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullImage {
+    pub id: String,
+    pub mime: String,
+    pub bytes: u64,
+    /// Data-URL: `data:<mime>;base64,<…>`.
+    pub data: String,
+}
+
+/// Schreibt Zahlen wie `JSON.stringify`: integral → ohne Nachkommastellen.
+fn number<S: serde::Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < 9.007_199_254_740_992e15 {
+        s.serialize_i64(*value as i64)
+    } else {
+        s.serialize_f64(*value)
+    }
+}
+
+/// `meta.feld || ''` für Textfelder: fehlend/`null`/leer → leerer String.
+/// Nicht-String-Skalare werden stringifiziert (JS würde sie roh durchreichen;
+/// handgeschriebene Sidecars mit falschem Typ sind aber kein gültiger Zustand).
+fn meta_text(meta: &Map<String, Value>, key: &str) -> String {
+    match meta.get(key) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `meta.seed == null ? null : meta.seed` — `null` und fehlend werden `null`,
+/// alles andere wird unverändert durchgereicht.
+fn present(value: Option<&Value>) -> Option<Value> {
+    value.filter(|item| !item.is_null()).cloned()
+}
+
+/// `meta.feld || null` — JS-Falsy (leer, `0`, `false`, `null`) wird `null`.
+fn truthy(value: Option<&Value>) -> Option<Value> {
+    match value? {
+        Value::Null => None,
+        Value::Bool(false) => None,
+        Value::String(text) if text.is_empty() => None,
+        Value::Number(number) if number.as_f64() == Some(0.0) => None,
+        other => Some(other.clone()),
+    }
+}
+
+/// Zerlegt einen Dateinamen in ID und Endung (`path.extname` +
+/// `path.basename(name, ext)`). `None`, wenn die Endung nicht in
+/// [`IMAGE_EXT`] steht — Gross-/Kleinschreibung ist egal.
+fn media_parts(file_name: &str) -> Option<(String, String)> {
+    let raw_ext = Path::new(file_name).extension()?.to_str()?;
+    let ext = format!(".{}", raw_ext.to_ascii_lowercase());
+    if !IMAGE_EXT.contains(&ext.as_str()) {
+        return None;
+    }
+    // Endung abschneiden, Schreibweise der ID bleibt erhalten.
+    let id = file_name[..file_name.len() - raw_ext.len() - 1].to_string();
+    Some((id, ext))
+}
+
+/// Liest `<id>.json`; fehlende, kaputte oder Nicht-Objekt-Sidecars ergeben
+/// leere Metadaten (JS: `catch → {}`).
+fn sidecar_meta(images_dir: &Path, id: &str) -> Map<String, Value> {
+    let raw = std::fs::read_to_string(images_dir.join(format!("{id}.json"))).unwrap_or_default();
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Endung eines Pfads in Kleinschreibung **mit** Punkt; leer, wenn keine.
+fn ext_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// MIME-Typ wie `mimeFor` im JS; unbekannte Endung → `image/png`.
+pub fn mime_for(path: &Path) -> &'static str {
+    match ext_of(path).as_str() {
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".mp4" => "video/mp4",
+        _ => "image/png",
+    }
+}
+
+/// Byte-Grenze eines Mediums: `.mp4` → Video, alles andere → Bild.
+pub fn max_bytes_for(ext: &str) -> u64 {
+    if ext.eq_ignore_ascii_case(".mp4") {
+        MAX_VIDEO_BYTES
+    } else {
+        MAX_IMAGE_BYTES
+    }
+}
+
+/// Prüft die **Rohbytes** gegen die Grenze — nie die Base64-Länge.
+pub fn ensure_media_size(ext: &str, bytes: u64) -> Result<(), GalleryError> {
+    if bytes > max_bytes_for(ext) {
+        return Err(GalleryError::ImageTooBig);
+    }
+    Ok(())
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|delta| delta.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Endung wie im JS: nur `^\.[a-z0-9]{2,5}$` (case-insensitive) wird
+/// übernommen, sonst `.png`. Trenner oder `..` können so nie in den
+/// Dateinamen rutschen.
+fn safe_ext(ext: Option<&str>) -> String {
+    static EXT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\.[a-z0-9]{2,5}$").expect("Endungs-Muster ist gültig"));
+    let raw = ext.unwrap_or("");
+    if !EXT_RE.is_match(raw) {
+        return ".png".to_string();
+    }
+    format!(".{}", raw.trim_start_matches('.').to_ascii_lowercase())
+}
+
+/// Serialisierungsfehler eines JSON-Werts (praktisch unmöglich) in einen
+/// E/A-Fehler übersetzen, statt zu panicken.
+fn json_error(err: serde_json::Error) -> GalleryError {
+    GalleryError::Io(io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// `fsp.rm(pfad, { force: true })`: fehlt die Datei, ist das kein Fehler.
+fn remove_file_if_present(path: &Path) -> Result<(), GalleryError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(GalleryError::Io(err)),
+    }
+}
+
+/// Liste der Galerie-Medien, neueste zuerst, auf `limit` gekappt.
+///
+/// Wie im JS: ein nicht lesbares Verzeichnis ist eine leere Liste (kein
+/// Fehler), unbekannte Endungen, ungültige IDs, Ordner und defekte Links
+/// fallen weg, Metadaten kommen aus dem `<id>.json`-Sidecar.
+pub fn gallery_list(images_dir: &Path, limit: usize) -> Vec<GalleryItem> {
+    let Ok(entries) = std::fs::read_dir(images_dir) else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some((id, ext)) = media_parts(&file_name) else {
+            continue;
+        };
+        if !image_logic::is_image_id(&id) {
+            continue;
+        }
+        // `stat` folgt Symlinks wie im JS; `isFile()` sortiert Ordner aus.
+        let Ok(stat) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if !stat.is_file() {
+            continue;
+        }
+        let meta = sidecar_meta(images_dir, &id);
+        let mtime = stat
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|delta| delta.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let created_at = match meta.get("createdAt") {
+            Some(Value::String(text)) if !text.is_empty() => text.clone(),
+            _ => benchmarks::iso_from_millis(mtime as i64),
+        };
+        let kind = match meta_text(&meta, "kind") {
+            kind if !kind.is_empty() => kind,
+            _ if ext == ".mp4" => "video".to_string(),
+            _ => "image".to_string(),
+        };
+        images.push(GalleryItem {
+            id,
+            file: file_name,
+            ext,
+            bytes: stat.len(),
+            mtime,
+            created_at,
+            prompt: meta_text(&meta, "prompt"),
+            negative: meta_text(&meta, "negative"),
+            model_id: meta_text(&meta, "modelId"),
+            model_name: meta_text(&meta, "modelName"),
+            engine_id: meta_text(&meta, "engineId"),
+            seed: present(meta.get("seed")),
+            steps: present(meta.get("steps")),
+            cfg: present(meta.get("cfg")),
+            width: truthy(meta.get("width")),
+            height: truthy(meta.get("height")),
+            kind,
+            elapsed_ms: truthy(meta.get("elapsedMs")),
+            frames: present(meta.get("frames")),
+        });
+    }
+    // Wie `sort((a, b) => b.mtime - a.mtime)`: neueste zuerst, stabil.
+    images.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+    images.truncate(limit);
+    images
+}
+
+/// Fingerprint der Galerie: `"<anzahl>:<neueste mtime in ms>"` — im JS
+/// `list.length + ':' + Math.round(newest)`. Der Renderer erkennt daran,
+/// ob sich ein Neuzeichnen lohnt.
+pub fn gallery_version(list: &[GalleryItem]) -> String {
+    let newest = list.iter().fold(0.0_f64, |acc, item| acc.max(item.mtime));
+    format!("{}:{}", list.len(), newest.round() as i64)
+}
+
+/// Legt Medium und JSON-Sidecar ab; das Sidecar ist die Galerie-Wahrheit.
+///
+/// Wie im JS: unbekannte Endungen werden `.png`, eine vorhandene Datei führt zu
+/// einer neuen ID (bis zu acht Versuche). Abweichung zum Original: die
+/// Größe wird schon beim Schreiben geprüft (dort erst beim Lesen in
+/// `imageFull`/`imageData`) — sonst wäre die Videogrenze auf dem Schreibpfad
+/// wirkungslos.
+pub fn save_media(
+    images_dir: &Path,
+    bytes: &[u8],
+    ext: Option<&str>,
+    meta: &Map<String, Value>,
+) -> Result<SavedMedia, GalleryError> {
+    let safe_ext = safe_ext(ext);
+    ensure_media_size(&safe_ext, bytes.len() as u64)?;
+    std::fs::create_dir_all(images_dir)?;
+
+    let mut id = image_logic::image_id();
+    let mut file = format!("{id}{safe_ext}");
+    for _ in 0..8 {
+        if !images_dir.join(&file).exists() {
+            break;
+        }
+        id = image_logic::image_id();
+        file = format!("{id}{safe_ext}");
+    }
+
+    let kind = match meta_text(meta, "kind") {
+        kind if !kind.is_empty() => kind,
+        _ if safe_ext == ".mp4" => "video".to_string(),
+        _ => "image".to_string(),
+    };
+    let created_at = benchmarks::iso_from_millis(now_millis());
+
+    let mut payload = meta.clone();
+    payload.insert("id".to_string(), json!(id.as_str()));
+    payload.insert("file".to_string(), json!(file.as_str()));
+    payload.insert("ext".to_string(), json!(safe_ext.as_str()));
+    payload.insert("kind".to_string(), json!(kind.as_str()));
+    payload.insert("createdAt".to_string(), json!(created_at.as_str()));
+
+    std::fs::write(images_dir.join(&file), bytes)?;
+    // Schlüssel liegen alphabetisch im Sidecar (`serde_json::Map` sortiert),
+    // das JS schreibt Einfüge-Reihenfolge. Inhalt und Format (zwei Leerzeichen
+    // pro Ebene, `JSON.stringify(payload, null, 2)`) sind gleich; beim Lesen
+    // spielt die Reihenfolge keine Rolle.
+    let text = serde_json::to_string_pretty(&Value::Object(payload.clone())).map_err(json_error)?;
+    std::fs::write(images_dir.join(format!("{id}.json")), text)?;
+
+    Ok(SavedMedia {
+        width: truthy(payload.get("width")),
+        height: truthy(payload.get("height")),
+        seed: present(payload.get("seed")),
+        id,
+        file,
+        ext: safe_ext,
+        bytes: bytes.len() as u64,
+    })
+}
+
+/// Bild speichern — immer als `.png`, wie `saveImage` im JS.
+pub fn save_image(
+    images_dir: &Path,
+    bytes: &[u8],
+    meta: &Map<String, Value>,
+) -> Result<SavedMedia, GalleryError> {
+    save_media(images_dir, bytes, Some(".png"), meta)
+}
+
+/// Defense in Depth zur Muster-Prüfung: keine Trenner, kein `..`.
+fn is_plain_image_id(id: &str) -> bool {
+    image_logic::is_image_id(id) && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+/// Löst eine Bilder-ID auf eine Datei im Galerie-Ordner auf (fail closed).
+///
+/// Zwei Hürden wie im JS: die ID muss dem Bilder-Muster entsprechen, und der
+/// kanonisierte Treffer muss **direkt** im Galerie-Ordner liegen. Ein Symlink
+/// nach draußen fällt damit durch; `..`-Tricks scheitern schon am Muster.
+pub fn image_path(images_dir: &Path, id: &str) -> Result<PathBuf, GalleryError> {
+    if !is_plain_image_id(id) {
+        return Err(GalleryError::InvalidPath);
+    }
+    let real_dir = std::fs::canonicalize(images_dir)?;
+    for ext in IMAGE_EXT {
+        let candidate = real_dir.join(format!("{id}{ext}"));
+        let Ok(real) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        // `real === path.join(realDir, path.basename(real))`
+        if real.parent() == Some(real_dir.as_path()) {
+            return Ok(real);
+        }
+    }
+    Err(GalleryError::ImageMissing { id: id.to_string() })
+}
+
+/// Volle Bilddaten als Data-URL (`data:<mime>;base64,…`), inklusive
+/// Größenprüfung nach Endung.
+pub fn image_full(images_dir: &Path, id: &str) -> Result<FullImage, GalleryError> {
+    let file = image_path(images_dir, id)?;
+    let stat = std::fs::metadata(&file)?;
+    ensure_media_size(&ext_of(&file), stat.len())?;
+    let data = std::fs::read(&file)?;
+    let mime = mime_for(&file);
+    Ok(FullImage {
+        id: id.to_string(),
+        mime: mime.to_string(),
+        bytes: stat.len(),
+        data: format!("data:{mime};base64,{}", BASE64.encode(&data)),
+    })
+}
+
+/// Löscht Medium und Sidecar. Fehlt das Medium, meldet [`image_path`] das
+/// (`img.error.imageMissing`) — wie im JS-Original.
+pub fn delete_image(images_dir: &Path, id: &str) -> Result<String, GalleryError> {
+    let file = image_path(images_dir, id)?;
+    remove_file_if_present(&file)?;
+    let sidecar = file
+        .parent()
+        .map(|dir| dir.join(format!("{id}.json")))
+        .unwrap_or_else(|| images_dir.join(format!("{id}.json")));
+    remove_file_if_present(&sidecar)?;
+    Ok(id.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1520,5 +1991,472 @@ mod tests {
         assert!(list.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /* ------------------------- Galerie (Gruppe 3) ------------------------- */
+
+    /// Feste, gültige Bilder-IDs (Muster `mh-<8 Ziffern>-<6 Ziffern>-<4–8>`).
+    const ID_A: &str = "mh-20261211-101500-aaaa";
+    const ID_B: &str = "mh-20261211-101600-bbbb";
+    const ID_C: &str = "mh-20261211-101700-cccc";
+
+    /// Legt eine Galerie-Datei an.
+    fn leg_medium(dir: &Path, id: &str, ext: &str, bytes: &[u8]) {
+        fs::write(dir.join(format!("{id}{ext}")), bytes).unwrap();
+    }
+
+    #[test]
+    fn gallery_list_filtert_unbekannte_endungen() {
+        let dir = scratch("galerie-endungen");
+        leg_medium(&dir, ID_A, ".png", b"bild");
+        leg_medium(&dir, ID_B, ".gif", b"gif");
+        leg_medium(&dir, ID_C, ".txt", b"text");
+
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].ext, ".png");
+        assert_eq!(list[0].file, format!("{ID_A}.png"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_nimmt_endung_in_grossschreibung() {
+        let dir = scratch("galerie-endung-gross");
+        fs::write(dir.join(format!("{ID_A}.JPG")), b"bild").unwrap();
+
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, ID_A);
+        assert_eq!(list[0].ext, ".jpg");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_ignoriert_ungueltige_ids() {
+        let dir = scratch("galerie-ids");
+        fs::write(dir.join("not-an-id.png"), b"x").unwrap();
+        fs::write(dir.join("mh-kaputt.png"), b"x").unwrap();
+        leg_medium(&dir, ID_A, ".png", b"x");
+
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, ID_A);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_liest_sidecar() {
+        let dir = scratch("galerie-sidecar");
+        leg_medium(&dir, ID_A, ".png", b"bild");
+        fs::write(
+            dir.join(format!("{ID_A}.json")),
+            r#"{"createdAt":"2026-12-11T10:15:00.000Z","prompt":"ein Hund","negative":"unscharf",
+               "modelId":"sdxl","modelName":"SDXL","engineId":"sd-cpp","seed":42,"steps":20,
+               "cfg":7.5,"width":1024,"height":768,"elapsedMs":1234,"frames":null}"#,
+        )
+        .unwrap();
+
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        let item = &list[0];
+        assert_eq!(item.created_at, "2026-12-11T10:15:00.000Z");
+        assert_eq!(item.prompt, "ein Hund");
+        assert_eq!(item.negative, "unscharf");
+        assert_eq!(item.model_id, "sdxl");
+        assert_eq!(item.model_name, "SDXL");
+        assert_eq!(item.engine_id, "sd-cpp");
+        assert_eq!(item.seed, Some(json!(42)));
+        assert_eq!(item.steps, Some(json!(20)));
+        assert_eq!(item.cfg, Some(json!(7.5)));
+        assert_eq!(item.width, Some(json!(1024)));
+        assert_eq!(item.height, Some(json!(768)));
+        assert_eq!(item.elapsed_ms, Some(json!(1234)));
+        assert_eq!(item.frames, None);
+        assert_eq!(item.kind, "image");
+        assert_eq!(item.bytes, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_ohne_sidecar_nutzt_dateizeit() {
+        let dir = scratch("galerie-ohne-sidecar");
+        leg_medium(&dir, ID_A, ".png", b"bild");
+
+        let item = &gallery_list(&dir, GALLERY_LIMIT)[0];
+        // `createdAt` fällt auf `new Date(mtimeMs).toISOString()` zurück.
+        assert_eq!(
+            item.created_at,
+            benchmarks::iso_from_millis(item.mtime as i64)
+        );
+        assert_eq!(item.created_at.len(), 24);
+        assert!(item.created_at.ends_with('Z'));
+        assert_eq!(item.prompt, "");
+        assert_eq!(item.model_id, "");
+        assert_eq!(item.seed, None);
+        assert_eq!(item.width, None);
+        assert_eq!(item.kind, "image");
+        assert!(item.mtime > 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_video_ohne_sidecar_ist_video() {
+        let dir = scratch("galerie-video");
+        leg_medium(&dir, ID_B, ".mp4", b"mp4");
+
+        let item = &gallery_list(&dir, GALLERY_LIMIT)[0];
+        assert_eq!(item.kind, "video");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_sortiert_neueste_zuerst_und_kappt() {
+        let dir = scratch("galerie-sortierung");
+        leg_medium(&dir, ID_A, ".png", b"a");
+        std::thread::sleep(Duration::from_millis(20));
+        leg_medium(&dir, ID_B, ".png", b"b");
+        std::thread::sleep(Duration::from_millis(20));
+        leg_medium(&dir, ID_C, ".png", b"c");
+
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        let ids: Vec<&str> = list.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec![ID_C, ID_B, ID_A]);
+
+        let gekappt = gallery_list(&dir, 2);
+        assert_eq!(gekappt.len(), 2);
+        assert_eq!(gekappt[0].id, ID_C);
+        assert!(gallery_list(&dir, 0).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_list_fehlendes_verzeichnis_ist_leer() {
+        let dir = scratch("galerie-fehlt").join("gibt-es-nicht");
+        assert!(gallery_list(&dir, GALLERY_LIMIT).is_empty());
+    }
+
+    #[test]
+    fn gallery_version_zaehlt_und_nimmt_neueste_zeit() {
+        let dir = scratch("galerie-version");
+        assert_eq!(gallery_version(&[]), "0:0");
+
+        leg_medium(&dir, ID_A, ".png", b"a");
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        assert_eq!(
+            gallery_version(&list),
+            format!("1:{}", list[0].mtime.round() as i64)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_media_schreibt_datei_und_sidecar() {
+        let dir = scratch("galerie-save");
+        let mut meta = Map::new();
+        meta.insert("prompt".to_string(), json!("ein Hund"));
+        meta.insert("seed".to_string(), json!(7));
+        meta.insert("width".to_string(), json!(512));
+
+        // Endung in Grossschreibung und mit führendem Punkt: `.PNG` → `.png`.
+        let saved = save_media(&dir, b"PNGDATEN", Some(".PNG"), &meta).unwrap();
+        assert!(image_logic::is_image_id(&saved.id));
+        assert_eq!(saved.ext, ".png");
+        assert_eq!(saved.file, format!("{}.png", saved.id));
+        assert_eq!(saved.bytes, 8);
+        assert_eq!(saved.width, Some(json!(512)));
+        assert_eq!(saved.height, None);
+        assert_eq!(saved.seed, Some(json!(7)));
+        assert_eq!(fs::read(dir.join(&saved.file)).unwrap(), b"PNGDATEN");
+
+        let raw = fs::read_to_string(dir.join(format!("{}.json", saved.id))).unwrap();
+        // `JSON.stringify(payload, null, 2)`: zwei Leerzeichen pro Ebene.
+        assert!(
+            raw.contains("\n  \"id\""),
+            "Sidecar nicht eingerückt: {raw}"
+        );
+        let sidecar: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sidecar["id"], json!(saved.id));
+        assert_eq!(sidecar["file"], json!(saved.file));
+        assert_eq!(sidecar["ext"], json!(".png"));
+        assert_eq!(sidecar["kind"], json!("image"));
+        assert_eq!(sidecar["prompt"], json!("ein Hund"));
+        assert!(sidecar.get("negative").is_none());
+        let created = sidecar["createdAt"].as_str().unwrap();
+        assert_eq!(created.len(), 24);
+        assert!(created.ends_with('Z'));
+
+        // Das frisch gespeicherte Medium steht in der Galerie.
+        let list = gallery_list(&dir, GALLERY_LIMIT);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, saved.id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_media_setzt_kind_video_fuer_mp4() {
+        let dir = scratch("galerie-save-video");
+        let saved = save_media(&dir, b"MP4DATEN", Some(".mp4"), &Map::new()).unwrap();
+        assert_eq!(saved.ext, ".mp4");
+
+        let raw = fs::read_to_string(dir.join(format!("{}.json", saved.id))).unwrap();
+        let sidecar: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sidecar["kind"], json!("video"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_media_ersetzt_unsichere_endung_durch_png() {
+        let dir = scratch("galerie-save-endung");
+        let saved = save_media(&dir, b"x", Some("../boese.exe"), &Map::new()).unwrap();
+        assert_eq!(saved.ext, ".png");
+        assert!(saved.file.ends_with(".png"));
+        assert!(!saved.file.contains("boese"));
+        assert!(dir.join(&saved.file).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_media_lehnt_zu_grosses_bild_ab() {
+        let dir = scratch("galerie-save-gross");
+        let zu_gross = vec![0u8; (MAX_IMAGE_BYTES + 1) as usize];
+
+        let err = save_media(&dir, &zu_gross, Some(".png"), &Map::new()).unwrap_err();
+        assert!(matches!(err, GalleryError::ImageTooBig));
+        assert_eq!(err.code(), "img.error.imageTooBig");
+        // Nichts geschrieben — kein halbes Medium auf der Platte.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grenzwerte_bild_und_video_exakt() {
+        assert_eq!(MAX_IMAGE_BYTES, 40 * 1024 * 1024);
+        assert_eq!(MAX_VIDEO_BYTES, 250 * 1024 * 1024);
+        assert_eq!(GALLERY_LIMIT, 24);
+
+        // Genau an der Grenze ist erlaubt, ein Byte mehr nicht.
+        assert!(ensure_media_size(".png", MAX_IMAGE_BYTES).is_ok());
+        assert!(ensure_media_size(".png", MAX_IMAGE_BYTES + 1).is_err());
+        assert!(ensure_media_size(".jpg", MAX_IMAGE_BYTES + 1).is_err());
+        assert!(ensure_media_size(".webp", MAX_IMAGE_BYTES + 1).is_err());
+        assert!(ensure_media_size(".mp4", MAX_VIDEO_BYTES).is_ok());
+        assert!(ensure_media_size(".mp4", MAX_VIDEO_BYTES + 1).is_err());
+        // Ein Video über der Bildgrenze bleibt zulässig.
+        assert!(ensure_media_size(".mp4", MAX_IMAGE_BYTES + 1).is_ok());
+        assert_eq!(max_bytes_for(".MP4"), MAX_VIDEO_BYTES);
+        assert_eq!(max_bytes_for(".png"), MAX_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn save_image_legt_png_ab() {
+        let dir = scratch("galerie-save-image");
+        let saved = save_image(&dir, b"\x89PNG", &Map::new()).unwrap();
+        assert_eq!(saved.ext, ".png");
+        assert!(dir.join(&saved.file).is_file());
+        assert!(dir.join(format!("{}.json", saved.id)).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_path_lehnt_pfadtricks_ab() {
+        let dir = scratch("galerie-pfad-guard");
+        for boese in [
+            "",
+            ".",
+            "..",
+            "../etc/passwd",
+            "mh-20261211-101500-aaaa/../../etc/passwd",
+            "mh-20261211-101500-aaaa\\..\\x",
+        ] {
+            let err = image_path(&dir, boese).unwrap_err();
+            assert!(
+                matches!(err, GalleryError::InvalidPath),
+                "ID {boese:?} muss abgelehnt werden"
+            );
+            assert_eq!(err.code(), "error.invalidPath");
+            // Auch das Löschen geht denselben Guard.
+            assert!(matches!(
+                delete_image(&dir, boese),
+                Err(GalleryError::InvalidPath)
+            ));
+        }
+        // Der Nachbarordner bleibt unangetastet.
+        let nachbar = dir.join("nachbar");
+        fs::create_dir_all(&nachbar).unwrap();
+        let _ = image_path(&dir, "../nachbar");
+        assert!(nachbar.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_path_findet_erlaubte_endungen() {
+        let dir = scratch("galerie-pfad-endungen");
+        for ext in IMAGE_EXT {
+            leg_medium(&dir, ID_A, ext, b"x");
+        }
+        // Reihenfolge wie `IMAGE_EXT`: `.png` gewinnt.
+        let pfad = image_path(&dir, ID_A).unwrap();
+        assert!(pfad.ends_with(format!("{ID_A}.png")));
+        assert!(pfad.is_absolute());
+
+        let webp = scratch("galerie-pfad-webp");
+        leg_medium(&webp, ID_B, ".webp", b"x");
+        assert!(image_path(&webp, ID_B)
+            .unwrap()
+            .ends_with(format!("{ID_B}.webp")));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&webp);
+    }
+
+    #[test]
+    fn image_path_meldet_fehlendes_bild() {
+        let dir = scratch("galerie-pfad-fehlt");
+        let err = image_path(&dir, ID_A).unwrap_err();
+        assert!(matches!(err, GalleryError::ImageMissing { .. }));
+        assert_eq!(err.code(), "img.error.imageMissing");
+        assert_eq!(err.params(), Some(json!({ "id": ID_A })));
+
+        // Fehlt der Galerie-Ordner selbst, ist das ein E/A-Fehler, kein "Bild weg".
+        let ohne = scratch("galerie-pfad-ordner-fehlt").join("nix");
+        assert!(matches!(image_path(&ohne, ID_A), Err(GalleryError::Io(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_path_verweigert_symlink_nach_aussen() {
+        let dir = scratch("galerie-pfad-symlink");
+        let aussen = scratch("galerie-pfad-symlink-aussen");
+        let ziel = aussen.join("geheim.png");
+        fs::write(&ziel, b"geheim").unwrap();
+        std::os::unix::fs::symlink(&ziel, dir.join(format!("{ID_A}.png"))).unwrap();
+
+        let err = image_path(&dir, ID_A).unwrap_err();
+        assert!(matches!(err, GalleryError::ImageMissing { .. }));
+        // Die Datei außerhalb bleibt unangetastet.
+        assert!(ziel.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&aussen);
+    }
+
+    #[test]
+    fn image_full_liefert_data_url() {
+        let dir = scratch("galerie-full");
+        leg_medium(&dir, ID_A, ".png", b"PNG");
+
+        let full = image_full(&dir, ID_A).unwrap();
+        assert_eq!(full.id, ID_A);
+        assert_eq!(full.mime, "image/png");
+        assert_eq!(full.bytes, 3);
+        assert_eq!(full.data, "data:image/png;base64,UE5H");
+
+        let video = scratch("galerie-full-video");
+        leg_medium(&video, ID_B, ".mp4", b"MP4");
+        let full = image_full(&video, ID_B).unwrap();
+        assert_eq!(full.mime, "video/mp4");
+        assert!(full.data.starts_with("data:video/mp4;base64,"));
+
+        let jpg = scratch("galerie-full-jpg");
+        leg_medium(&jpg, ID_C, ".jpeg", b"J");
+        assert_eq!(image_full(&jpg, ID_C).unwrap().mime, "image/jpeg");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&video);
+        let _ = fs::remove_dir_all(&jpg);
+    }
+
+    #[test]
+    fn image_full_lehnt_zu_grosse_datei_ab() {
+        let dir = scratch("galerie-full-gross");
+        // Sparse-Datei: Größe ohne echte Bytes auf der Platte.
+        fs::File::create(dir.join(format!("{ID_A}.png")))
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .unwrap();
+
+        let err = image_full(&dir, ID_A).unwrap_err();
+        assert!(matches!(err, GalleryError::ImageTooBig));
+        assert_eq!(err.code(), "img.error.imageTooBig");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_image_loescht_datei_und_sidecar() {
+        let dir = scratch("galerie-delete");
+        leg_medium(&dir, ID_A, ".png", b"a");
+        leg_medium(&dir, ID_B, ".png", b"b");
+        fs::write(dir.join(format!("{ID_A}.json")), "{}").unwrap();
+        fs::write(dir.join(format!("{ID_B}.json")), "{}").unwrap();
+
+        assert_eq!(delete_image(&dir, ID_A).unwrap(), ID_A);
+        assert!(!dir.join(format!("{ID_A}.png")).exists());
+        assert!(!dir.join(format!("{ID_A}.json")).exists());
+        // Der Nachbar bleibt vollständig erhalten.
+        assert!(dir.join(format!("{ID_B}.png")).is_file());
+        assert!(dir.join(format!("{ID_B}.json")).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_image_meldet_fehlendes_bild() {
+        let dir = scratch("galerie-delete-fehlt");
+        let err = delete_image(&dir, ID_A).unwrap_err();
+        assert!(matches!(err, GalleryError::ImageMissing { .. }));
+        assert_eq!(err.code(), "img.error.imageMissing");
+    }
+
+    #[test]
+    fn gallery_item_serialisiert_im_js_format() {
+        let item = GalleryItem {
+            id: ID_A.to_string(),
+            file: format!("{ID_A}.png"),
+            ext: ".png".to_string(),
+            bytes: 3,
+            mtime: 1_700_000_000_123.0,
+            created_at: "2026-12-11T10:15:00.000Z".to_string(),
+            prompt: String::new(),
+            negative: String::new(),
+            model_id: String::new(),
+            model_name: String::new(),
+            engine_id: String::new(),
+            seed: None,
+            steps: None,
+            cfg: None,
+            width: None,
+            height: None,
+            kind: "image".to_string(),
+            elapsed_ms: None,
+            frames: None,
+        };
+
+        let text = serde_json::to_string(&item).unwrap();
+        // Ganze Millisekunden ohne `.0`, wie `JSON.stringify`.
+        assert!(text.contains("\"mtime\":1700000000123,"), "{text}");
+        assert!(text.contains("\"createdAt\":\"2026-12-11T10:15:00.000Z\""));
+        assert!(text.contains("\"modelId\":\"\""), "camelCase fehlt: {text}");
+        assert!(text.contains("\"elapsedMs\":null"));
+
+        let mut gebrochen = item.clone();
+        gebrochen.mtime = 1_700_000_000_123.5;
+        let text = serde_json::to_string(&gebrochen).unwrap();
+        assert!(text.contains("\"mtime\":1700000000123.5,"), "{text}");
     }
 }
