@@ -30,6 +30,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::benchmarks;
 use crate::download::{self, hf_resolve_url, part_path, DownloadError, Outcome};
 use crate::hf::{self, HfError};
 use crate::image_logic::{self, Component};
@@ -711,6 +712,445 @@ pub fn delete_model_files(
     Ok(model_id.to_string())
 }
 
+/* ------------------------ Engine-Installation ------------------------ */
+
+/// Engine-Release-Metadaten (Asset-Auswahl für die Plattform).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRelease {
+    pub name: String,
+    pub size: f64,
+    pub url: String,
+    pub sha256: Option<String>,
+    pub tag: String,
+}
+
+/// Fehler bei der Engine-Installation.
+#[derive(Debug)]
+pub enum EngineError {
+    /// Unbekannte Engine oder Engine ohne `releaseApi`.
+    Unknown(String),
+    /// Kein Asset für die Plattform gefunden.
+    AssetMissing {
+        name: String,
+        platform: String,
+        arch: String,
+    },
+    /// Prüfsumme fehlt.
+    DigestMissing { file: String },
+    /// Binary fehlt im Archiv.
+    BinaryMissing { id: String },
+    /// Pfad-Guard: Ziel läge nicht echt unterhalb des Backends-Verzeichnisses.
+    InvalidPath,
+    /// Download-Fehler.
+    Download(ImageDownloadError),
+    /// Integritätsprüfung fehlgeschlagen.
+    Integrity(IntegrityError),
+    /// Archiv-Fehler.
+    Archive(crate::archive::ArchiveError),
+    /// Pfad-Guard-Fehler.
+    PathGuard(crate::paths::PathError),
+    /// E/A-Fehler.
+    Io(io::Error),
+}
+
+impl EngineError {
+    /// i18n-Schlüssel für die Oberfläche.
+    pub fn code(&self) -> &'static str {
+        match self {
+            EngineError::Unknown(_) => "img.error.engineUnknown",
+            EngineError::AssetMissing { .. } => "img.error.engineAsset",
+            EngineError::DigestMissing { .. } => "error.digestMissing",
+            EngineError::BinaryMissing { .. } => "img.error.engineBinary",
+            EngineError::PathGuard(_) => "error.invalidPath",
+            EngineError::InvalidPath => "error.invalidPath",
+            EngineError::Io(_) => "error.io",
+            EngineError::Download(err) => err.code(),
+            EngineError::Integrity(err) => err.code(),
+            EngineError::Archive(err) => err.key(),
+        }
+    }
+
+    /// Parameter für die Übersetzung; nur die, die der Schlüssel verlangt.
+    pub fn params(&self) -> Option<Value> {
+        match self {
+            EngineError::Unknown(id) => Some(json!({ "id": id })),
+            EngineError::AssetMissing {
+                name,
+                platform,
+                arch,
+            } => Some(json!({ "name": name, "platform": platform, "arch": arch })),
+            EngineError::Download(err) => err.params(),
+            EngineError::Integrity(err) => match err {
+                IntegrityError::DigestMissing { file }
+                | IntegrityError::DigestMismatch { file } => Some(json!({ "file": file })),
+                _ => None,
+            },
+            EngineError::Archive(err) => {
+                let mut map = serde_json::Map::new();
+                for (key, value) in err.detail() {
+                    map.insert(key.to_string(), json!(value));
+                }
+                Some(Value::Object(map))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Unknown(id) => write!(f, "Unbekannte Engine: {id}"),
+            EngineError::AssetMissing {
+                name,
+                platform,
+                arch,
+            } => {
+                write!(f, "Kein Asset für {name} ({platform}/{arch})")
+            }
+            EngineError::DigestMissing { file } => write!(f, "Prüfsumme fehlt für {file}"),
+            EngineError::BinaryMissing { id } => write!(f, "Binary fehlt für Engine {id}"),
+            EngineError::InvalidPath => f.write_str("ungültiger Pfad"),
+            EngineError::PathGuard(err) => write!(f, "{err}"),
+            EngineError::Download(err) => write!(f, "{err}"),
+            EngineError::Integrity(err) => write!(f, "{err}"),
+            EngineError::Archive(err) => write!(f, "{err}"),
+            EngineError::Io(err) => write!(f, "Dateizugriff fehlgeschlagen: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EngineError::Download(err) => Some(err),
+            EngineError::Integrity(err) => Some(err),
+            EngineError::PathGuard(err) => Some(err),
+            EngineError::Archive(err) => Some(err),
+            EngineError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImageDownloadError> for EngineError {
+    fn from(err: ImageDownloadError) -> Self {
+        EngineError::Download(err)
+    }
+}
+
+impl From<IntegrityError> for EngineError {
+    fn from(err: IntegrityError) -> Self {
+        EngineError::Integrity(err)
+    }
+}
+
+impl From<crate::archive::ArchiveError> for EngineError {
+    fn from(err: crate::archive::ArchiveError) -> Self {
+        EngineError::Archive(err)
+    }
+}
+
+impl From<crate::paths::PathError> for EngineError {
+    fn from(err: crate::paths::PathError) -> Self {
+        EngineError::PathGuard(err)
+    }
+}
+
+/// Holt die Release-Metadaten einer Engine und wählt das passende Asset aus.
+///
+/// Semantik wie im JS-Original:
+/// - Engine muss existieren und `releaseApi` haben.
+/// - Asset-Auswahl über `pickEngineAsset` (Plattform/Architektur-Muster).
+/// - Ohne passendes Asset: Fehler `img.error.engineAsset`.
+pub async fn engine_release(
+    client: &reqwest::Client,
+    engine_id: &str,
+) -> Result<EngineRelease, EngineError> {
+    let def = image_logic::engine(engine_id)
+        .ok_or_else(|| EngineError::Unknown(engine_id.to_string()))?;
+    let release_api = def
+        .release_api
+        .as_deref()
+        .ok_or_else(|| EngineError::Unknown(engine_id.to_string()))?;
+
+    let release = hf::get_json(client, release_api)
+        .await
+        .map_err(|err| EngineError::Download(ImageDownloadError::Hf(err)))?;
+
+    let asset = image_logic::pick_engine_asset(
+        engine_id,
+        Some(&serde_json::from_value(release).unwrap_or_default()),
+        Some(image_logic::node_platform()),
+        Some(image_logic::node_arch()),
+    )
+    .ok_or_else(|| EngineError::AssetMissing {
+        name: def.name.clone(),
+        platform: image_logic::node_platform().to_string(),
+        arch: image_logic::node_arch().to_string(),
+    })?;
+
+    Ok(EngineRelease {
+        name: asset.name,
+        size: asset.size,
+        sha256: asset.sha256,
+        tag: asset.tag,
+        url: asset.url,
+    })
+}
+
+/// Sucht die Binary-Datei einer Engine im entpackten Verzeichnis.
+///
+/// Semantik wie im JS-Original:
+/// - Rekursive Suche bis Tiefe 4.
+/// - Sucht nach `binaryNames` (+ `.exe` auf Windows).
+/// - Erste Trefferdatei wird zurückgegeben.
+pub fn find_engine_binary(engine_id: &str, root: &Path) -> Option<PathBuf> {
+    let names: Vec<String> = image_logic::engine(engine_id)?
+        .binary_names
+        .iter()
+        .flat_map(|name| {
+            if image_logic::node_platform() == "win32" {
+                vec![name.clone(), format!("{name}.exe")]
+            } else {
+                vec![name.clone()]
+            }
+        })
+        .collect();
+
+    fn walk(dir: &Path, depth: u32, names: &[String]) -> Option<PathBuf> {
+        if depth > 4 {
+            return None;
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path, depth + 1, names) {
+                    return Some(found);
+                }
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if names.iter().any(|n| n == name) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    walk(root, 0, &names)
+}
+
+/// Installiert eine Engine: Asset herunterladen, entpacken, Binary setzen,
+/// Manifest schreiben.
+///
+/// Semantik wie im JS-Original:
+/// - Download nach `backendsDir/.tmp/<engineId>-<timestamp>.zip`.
+/// - Integritätsprüfung (SHA256).
+/// - Entpacken nach `backendsDir/<engineId>`.
+/// - Binary suchen und chmod 755 (nicht Windows).
+/// - Manifest `modelharbor-image-engine.json` schreiben.
+pub async fn install_engine<F>(
+    client: &reqwest::Client,
+    engine_id: &str,
+    backends_dir: &Path,
+    mut on_progress: F,
+) -> Result<Value, EngineError>
+where
+    F: FnMut(Value),
+{
+    let def = image_logic::engine(engine_id)
+        .ok_or_else(|| EngineError::Unknown(engine_id.to_string()))?;
+    let _release_api = def
+        .release_api
+        .as_deref()
+        .ok_or_else(|| EngineError::Unknown(engine_id.to_string()))?;
+
+    let release = engine_release(client, engine_id).await?;
+    let sha256 = release
+        .sha256
+        .as_deref()
+        .ok_or_else(|| EngineError::DigestMissing {
+            file: release.name.clone(),
+        })?;
+
+    let tmp_dir = backends_dir.join(".tmp");
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(EngineError::Io)?;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let archive = tmp_dir.join(format!("{engine_id}-{timestamp}.zip"));
+
+    let result: Result<PathBuf, EngineError> = async {
+        // Download
+        download_stream(client, &release.url, &archive, |progress| {
+            on_progress(json!({
+                "phase": "download",
+                "engineId": engine_id,
+                "file": release.name,
+                "received": progress.received,
+                "total": progress.total.unwrap_or(release.size as u64),
+                "percent": progress.percent.unwrap_or(0.0),
+            }));
+        })
+        .await?;
+
+        // Integrität
+        integrity::verify_download(
+            &archive,
+            &Expected {
+                sha256: Some(sha256),
+                blob_id: None,
+            },
+            &release.name,
+        )?;
+
+        on_progress(json!({
+            "phase": "extract",
+            "engineId": engine_id,
+            "file": release.name,
+            "percent": 100.0,
+        }));
+
+        // Vorheriges Ziel löschen
+        let target_dir = backends_dir.join(engine_id);
+        let _ = tokio::fs::remove_dir_all(&target_dir).await;
+        tokio::fs::create_dir_all(&target_dir)
+            .await
+            .map_err(EngineError::Io)?;
+
+        // Entpacken
+        crate::archive::extract(&archive, &target_dir, crate::archive::Budget::default())?;
+
+        Ok(target_dir)
+    }
+    .await;
+
+    // Archiv aufräumen
+    let _ = tokio::fs::remove_file(&archive).await;
+
+    let target_dir = result?;
+
+    // Binary suchen
+    let binary =
+        find_engine_binary(engine_id, &target_dir).ok_or_else(|| EngineError::BinaryMissing {
+            id: engine_id.to_string(),
+        })?;
+
+    // Chmod (nicht Windows)
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
+        if let Some(bin_dir) = binary.parent() {
+            if let Ok(entries) = std::fs::read_dir(bin_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.ends_with(".so")
+                            || name.ends_with(".dylib")
+                            || name.ends_with(".dll")
+                        {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Manifest
+    let manifest = json!({
+        "id": engine_id,
+        "label": def.name,
+        "release": release.tag,
+        "installedAt": benchmarks::iso_from_millis(timestamp as i64),
+        "serverPath": binary.to_string_lossy(),
+        "sizeBytes": release.size,
+    });
+
+    let manifest_path = target_dir.join("modelharbor-image-engine.json");
+    tokio::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .await
+    .map_err(EngineError::Io)?;
+
+    Ok(manifest)
+}
+
+/// Listet installierte Engines aus dem Manifest und der Binary-Suche.
+///
+/// Semantik wie im JS-Original:
+/// - Iteriert über `ENGINE_IDS` (ohne `comfyui`).
+/// - Liest `modelharbor-image-engine.json`.
+/// - Fallback: `findEngineBinary`.
+/// - Prüft, ob die Binary existiert.
+pub fn list_installed_engines(backends_dir: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for engine_id in image_logic::engine_ids() {
+        if engine_id == "comfyui" {
+            continue;
+        }
+        let dir = backends_dir.join(engine_id);
+        let manifest_path = dir.join("modelharbor-image-engine.json");
+        if let Ok(manifest_raw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_str::<Value>(&manifest_raw) {
+                let binary = manifest
+                    .get("serverPath")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .or_else(|| find_engine_binary(engine_id, &dir));
+                if let Some(binary) = binary {
+                    if binary.exists() {
+                        let mut entry = manifest;
+                        entry["id"] = json!(engine_id);
+                        entry["serverPath"] = json!(binary.to_string_lossy());
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Entfernt eine Engine.
+///
+/// Semantik wie im JS-Original:
+/// - Engine muss existieren und nicht `comfyui` sein.
+/// - Pfad-Guard: Ziel muss echt unterhalb von `backendsDir` liegen.
+/// - Rekursives Löschen.
+pub fn remove_engine(backends_dir: &Path, engine_id: &str) -> Result<(), EngineError> {
+    if engine_id == "comfyui" {
+        return Err(EngineError::Unknown(engine_id.to_string()));
+    }
+    if image_logic::engine(engine_id).is_none() {
+        return Err(EngineError::Unknown(engine_id.to_string()));
+    }
+
+    let root = paths::resolve(backends_dir)?;
+    let target = paths::resolve(&root.join(engine_id))?;
+    if !paths::is_within(&root, &target) {
+        return Err(EngineError::InvalidPath);
+    }
+
+    match std::fs::remove_dir_all(&target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EngineError::Io(err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,5 +1446,79 @@ mod tests {
     fn groesse_in_gigabyte_hat_zwei_stellen() {
         assert_eq!(gigabytes(2_147_483_648), "2.00");
         assert_eq!(gigabytes(0), "0.00");
+    }
+
+    #[test]
+    fn engine_release_unbekannte_engine() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(engine_release(&client(), "unbekannt"))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unknown(_)));
+        assert_eq!(err.code(), "img.error.engineUnknown");
+    }
+
+    #[test]
+    fn find_engine_binary_finnt_datei() {
+        let dir = scratch("engine-binary-test");
+        let _ = fs::create_dir_all(dir.join("subdir"));
+        fs::write(dir.join("subdir/sd-server"), b"binary").unwrap();
+
+        let found = find_engine_binary("sd-cpp", &dir);
+        assert!(found.is_some());
+        assert_eq!(found.unwrap(), dir.join("subdir/sd-server"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_engine_binary_tiefe_begrenzt() {
+        let dir = scratch("engine-binary-depth");
+        let mut current = dir.clone();
+        for i in 0..6 {
+            current = current.join(format!("level{i}"));
+            let _ = fs::create_dir_all(&current);
+        }
+        fs::write(current.join("sd-server"), b"binary").unwrap();
+
+        // Tiefe 6 sollte nicht gefunden werden (max Tiefe 4)
+        let found = find_engine_binary("sd-cpp", &dir);
+        assert!(found.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_engine_lehnt_comfyui_ab() {
+        let dir = scratch("engine-remove-comfyui");
+        let _ = fs::create_dir_all(&dir);
+
+        let err = remove_engine(&dir, "comfyui").unwrap_err();
+        assert!(matches!(err, EngineError::Unknown(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_engine_unbekannte_engine() {
+        let dir = scratch("engine-remove-unknown");
+        let _ = fs::create_dir_all(&dir);
+
+        // Unbekannte Engine sollte abgelehnt werden
+        let err = remove_engine(&dir, "unbekannte-engine").unwrap_err();
+        assert!(matches!(err, EngineError::Unknown(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_installed_engines_ohne_manifest() {
+        let dir = scratch("engine-list-empty");
+        let _ = fs::create_dir_all(&dir);
+
+        let list = list_installed_engines(&dir);
+        assert!(list.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
