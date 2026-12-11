@@ -7,6 +7,8 @@
 /// Crate version, exposed for the scaffold binaries and later phases.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod kv;
+
 #[cfg(test)]
 mod tests {
     #[test]
