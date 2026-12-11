@@ -8,6 +8,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod kv;
+pub mod settings;
 
 #[cfg(test)]
 mod tests {

@@ -49,8 +49,16 @@ pub fn kv_estimate_gb(
     cache_type_v: Option<&str>,
 ) -> f64 {
     let base = if base_gb.is_nan() { 0.0 } else { base_gb };
-    let ref_ctx = if base_ctx.is_nan() || base_ctx == 0.0 { 8192.0 } else { base_ctx };
-    let want_ctx = if ctx.is_nan() || ctx == 0.0 { 8192.0 } else { ctx };
+    let ref_ctx = if base_ctx.is_nan() || base_ctx == 0.0 {
+        8192.0
+    } else {
+        base_ctx
+    };
+    let want_ctx = if ctx.is_nan() || ctx == 0.0 {
+        8192.0
+    } else {
+        ctx
+    };
     base * (want_ctx / ref_ctx) * kv_factor(cache_type_k, cache_type_v)
 }
 
@@ -95,10 +103,7 @@ mod tests {
         assert_eq!(base, 2.0);
         assert_eq!(kv_estimate_gb(2.0, 8192.0, 8192.0, None, None), 2.0);
         assert!(
-            (kv_estimate_gb(2.0, 8192.0, 8192.0, Some("q4_0"), Some("q4_0"))
-                - 0.5625)
-                .abs()
-                < 1e-9
+            (kv_estimate_gb(2.0, 8192.0, 8192.0, Some("q4_0"), Some("q4_0")) - 0.5625).abs() < 1e-9
         );
     }
 
