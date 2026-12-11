@@ -342,6 +342,180 @@ pub fn normalize_url(value: &str) -> Result<String, ImageServiceError> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
+/* --------------------------- Pure-Helper --------------------------- */
+
+/// `normalizeComfyParams(raw)`: Normalisiert ComfyUI-Parameter.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 693-709.
+/// Clamp/snap nutzt `image_logic::clamp_number` und `image_logic::snap_size`.
+pub fn normalize_comfy_params(raw: &Value) -> Value {
+    use crate::image_logic::{clamp_number, snap_size};
+
+    let src = raw.as_object().cloned().unwrap_or_default();
+    let ccfg = crate::image_logic::engine("comfyui");
+
+    let steps = clamp_number(
+        src.get("steps").and_then(|v| v.as_f64()),
+        1.0,
+        100.0,
+        20.0,
+    )
+    .round();
+
+    let cfg = (clamp_number(
+        src.get("cfg").and_then(|v| v.as_f64()),
+        0.0,
+        30.0,
+        7.0,
+    ) * 100.0)
+        .round()
+        / 100.0;
+
+    let width = snap_size(src.get("width").and_then(|v| v.as_f64()), 1024.0);
+    let height = snap_size(src.get("height").and_then(|v| v.as_f64()), 1024.0);
+
+    let batch = clamp_number(
+        src.get("batch").and_then(|v| v.as_f64()),
+        1.0,
+        4.0,
+        1.0,
+    )
+    .round();
+
+    let sampler = {
+        let raw_sampler = src.get("sampler").map(js_text).unwrap_or_default();
+        let allowed: &[String] = ccfg.map(|e| e.samplers.as_slice()).unwrap_or(&[]);
+        if allowed.contains(&raw_sampler) {
+            raw_sampler
+        } else {
+            "euler".to_string()
+        }
+    };
+
+    let scheduler = {
+        let raw_scheduler = src.get("scheduler").map(js_text).unwrap_or_default();
+        let allowed: &[String] = ccfg.map(|e| e.schedulers.as_slice()).unwrap_or(&[]);
+        if allowed.contains(&raw_scheduler) {
+            raw_scheduler
+        } else {
+            "normal".to_string()
+        }
+    };
+
+    let negative = src
+        .get("negative")
+        .filter(|v| js_truthy(v))
+        .map(js_text)
+        .unwrap_or_default();
+
+    let mut out = Map::new();
+    out.insert("steps".into(), Value::from(steps));
+    out.insert("cfg".into(), Value::from(cfg));
+    out.insert("width".into(), Value::from(width));
+    out.insert("height".into(), Value::from(height));
+    out.insert("batch".into(), Value::from(batch));
+    out.insert("sampler".into(), Value::String(sampler));
+    out.insert("scheduler".into(), Value::String(scheduler));
+    out.insert("negative".into(), Value::String(negative));
+    Value::Object(out)
+}
+
+/// `toBudget(value)`: Konvertiert einen Wert in einen positiven Integer oder `null`.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 822-825.
+pub fn to_budget(value: &Value) -> Option<i64> {
+    let number = value.as_f64()?;
+    if number.is_finite() && number > 0.0 {
+        Some(number.round() as i64)
+    } else {
+        None
+    }
+}
+
+/// `errorDetail(data, text)`: Extrahiert Fehlerdetails aus HTTP-Antworten.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 75-82.
+/// Cappt auf 300 Zeichen. Die `||`-Kette nutzt JS-Truthiness: ein leeres
+/// `error`-Feld fällt auf `message`/`detail` zurück, nicht auf „vorhanden".
+pub fn error_detail(data: Option<&Value>, text: Option<&str>) -> String {
+    // `data && (data.error || data.message || data.detail)` — Truthiness-Kette.
+    let value = data.and_then(|d| {
+        ["error", "message", "detail"]
+            .iter()
+            .filter_map(|key| d.get(*key))
+            .find(|v| js_truthy(v))
+    });
+
+    if let Some(v) = value {
+        if let Some(s) = v.as_str() {
+            return s.chars().take(300).collect();
+        }
+        if v.is_object() || v.is_array() {
+            return serde_json::to_string(v)
+                .map(|s| s.chars().take(300).collect())
+                .unwrap_or_default();
+        }
+    }
+
+    if let Some(t) = text {
+        return t.trim().chars().take(300).collect();
+    }
+
+    String::new()
+}
+
+/// `collectComfyImages(entry)`: Sammelt Bilder aus ComfyUI-Outputs.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 1112-1127.
+/// Gibt eine Liste von `{filename, subfolder, type}` zurück.
+///
+/// Hinweis: Die Reihenfolge folgt der `serde_json::Map`-Sortierung (BTreeMap),
+/// nicht der JS-Einfüge-Reihenfolge — bekannte Abweichung des Ports.
+pub fn collect_comfy_images(entry: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let outputs = entry.get("outputs").and_then(|v| v.as_object());
+
+    if let Some(map) = outputs {
+        for node in map.values() {
+            // `if (!node || !Array.isArray(node.images)) continue`
+            let images = node.get("images").and_then(|v| v.as_array());
+            if let Some(arr) = images {
+                for image in arr {
+                    // `if (!image || !image.filename) continue` — filename truthy?
+                    let filename = image.get("filename").filter(|v| js_truthy(v));
+                    if let Some(fname) = filename {
+                        let mut item = Map::new();
+                        item.insert("filename".into(), Value::String(js_text(fname)));
+                        item.insert(
+                            "subfolder".into(),
+                            Value::String(
+                                image
+                                    .get("subfolder")
+                                    .filter(|v| js_truthy(v))
+                                    .map(js_text)
+                                    .unwrap_or_default(),
+                            ),
+                        );
+                        item.insert(
+                            "type".into(),
+                            Value::String(
+                                image
+                                    .get("type")
+                                    .filter(|v| js_truthy(v))
+                                    .map(js_text)
+                                    .unwrap_or_else(|| "output".to_string()),
+                            ),
+                        );
+                        out.push(Value::Object(item));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,5 +776,132 @@ mod tests {
             ImageServiceError::InvalidComfyUrl.code(),
             "img.error.comfyUrl"
         );
+    }
+
+    #[test]
+    fn normalize_comfy_params_klemmt_und_füllt_defaults() {
+        let raw = json!({
+            "steps": 500,
+            "cfg": 99,
+            "width": 1000,
+            "height": 100,
+            "batch": 10,
+            "sampler": "unbekannt",
+            "scheduler": "unbekannt",
+            "negative": ""
+        });
+        let result = normalize_comfy_params(&raw);
+        assert_eq!(result["steps"], json!(100.0));
+        assert_eq!(result["cfg"], json!(30.0));
+        assert_eq!(result["width"], json!(1024.0));
+        assert_eq!(result["height"], json!(256.0));
+        assert_eq!(result["batch"], json!(4.0));
+        assert_eq!(result["sampler"], json!("euler"));
+        assert_eq!(result["scheduler"], json!("normal"));
+        assert_eq!(result["negative"], json!(""));
+    }
+
+    #[test]
+    fn normalize_comfy_params_übernimmt_gültige_sampler_und_scheduler() {
+        let raw = json!({
+            "sampler": "dpmpp_2m",
+            "scheduler": "karras"
+        });
+        let result = normalize_comfy_params(&raw);
+        assert_eq!(result["sampler"], json!("dpmpp_2m"));
+        assert_eq!(result["scheduler"], json!("karras"));
+    }
+
+    #[test]
+    fn to_budget_rundet_positive_zahlen() {
+        assert_eq!(to_budget(&json!(3.7)), Some(4));
+        assert_eq!(to_budget(&json!(0.5)), Some(1));
+        assert_eq!(to_budget(&json!(-1)), None);
+        assert_eq!(to_budget(&json!(0)), None);
+        assert_eq!(to_budget(&json!("text")), None);
+        assert_eq!(to_budget(&json!(null)), None);
+    }
+
+    #[test]
+    fn error_detail_extrahiert_aus_error_message_detail() {
+        let data = json!({"error": "Fehler aufgetreten"});
+        assert_eq!(error_detail(Some(&data), None), "Fehler aufgetreten");
+
+        let data = json!({"message": "Nachricht"});
+        assert_eq!(error_detail(Some(&data), None), "Nachricht");
+
+        let data = json!({"detail": "Details"});
+        assert_eq!(error_detail(Some(&data), None), "Details");
+
+        let data = json!({"error": "", "message": "Fallback"});
+        assert_eq!(error_detail(Some(&data), None), "Fallback");
+    }
+
+    #[test]
+    fn error_detail_cappt_auf_300_zeichen() {
+        let long = "x".repeat(500);
+        let data = json!({"error": long});
+        assert_eq!(error_detail(Some(&data), None).len(), 300);
+    }
+
+    #[test]
+    fn error_detail_fällt_auf_text_zurück() {
+        assert_eq!(error_detail(None, Some("  Text  ")), "Text");
+        assert_eq!(error_detail(Some(&json!({})), Some("Text")), "Text");
+    }
+
+    #[test]
+    fn collect_comfy_images_sammelt_bilder_aus_outputs() {
+        let entry = json!({
+            "outputs": {
+                "node1": {
+                    "images": [
+                        {"filename": "img1.png", "subfolder": "sub", "type": "output"},
+                        {"filename": "img2.png"}
+                    ]
+                },
+                "node2": {
+                    "images": [
+                        {"filename": "img3.png", "type": "temp"}
+                    ]
+                }
+            }
+        });
+        let result = collect_comfy_images(&entry);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0]["filename"], json!("img1.png"));
+        assert_eq!(result[0]["subfolder"], json!("sub"));
+        assert_eq!(result[0]["type"], json!("output"));
+        assert_eq!(result[1]["filename"], json!("img2.png"));
+        assert_eq!(result[1]["subfolder"], json!(""));
+        assert_eq!(result[1]["type"], json!("output"));
+        assert_eq!(result[2]["filename"], json!("img3.png"));
+        assert_eq!(result[2]["type"], json!("temp"));
+    }
+
+    #[test]
+    fn collect_comfy_images_ignoriert_leere_und_fehlende_filename() {
+        let entry = json!({
+            "outputs": {
+                "node1": {
+                    "images": [
+                        {"filename": ""},
+                        {"filename": null},
+                        {"subfolder": "x"},
+                        {"filename": "valid.png"}
+                    ]
+                }
+            }
+        });
+        let result = collect_comfy_images(&entry);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["filename"], json!("valid.png"));
+    }
+
+    #[test]
+    fn collect_comfy_images_gibt_leere_liste_für_leere_outputs() {
+        assert!(collect_comfy_images(&json!({})).is_empty());
+        assert!(collect_comfy_images(&json!({"outputs": {}})).is_empty());
+        assert!(collect_comfy_images(&json!({"outputs": {"node": {}}})).is_empty());
     }
 }
