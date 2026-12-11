@@ -470,6 +470,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_onnx_folder_inside_an_extra_folder_is_recognised() {
+        let own = temp_dir("ext-onnx-own");
+        std::fs::create_dir_all(&own).expect("own");
+        let extra = temp_dir("ext-onnx-extra");
+        touch(&extra.join("vendor/onnxmodel/genai_config.json"), 64);
+        touch(
+            &extra.join("vendor/onnxmodel/model.onnx"),
+            ONNX_MIN_MODEL_BYTES + 512,
+        );
+        let models = list_local(&own, std::slice::from_ref(&extra)).await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].is_onnx, Some(true));
+        assert!(models[0].external);
+        assert_eq!(models[0].repo, "vendor/onnxmodel");
+        assert_eq!(models[0].source_index, Some(0));
+    }
+
+    #[tokio::test]
+    async fn every_extra_folder_gets_its_own_index() {
+        let own = temp_dir("multi-own");
+        let first = temp_dir("multi-first");
+        let second = temp_dir("multi-second");
+        touch(&first.join("repo/one.gguf"), 4);
+        touch(&second.join("repo/two.gguf"), 4);
+        let models = list_local(&own, &[first, second]).await;
+        assert_eq!(models.len(), 2);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"ext0:repo/one.gguf"));
+        assert!(ids.contains(&"ext1:repo/two.gguf"));
+        assert_ne!(models[0].source_index, models[1].source_index);
+    }
+
+    #[tokio::test]
+    async fn a_missing_extra_folder_is_simply_empty() {
+        let own = temp_dir("missing-own");
+        let missing = own.join("does-not-exist");
+        let empty = own.join("empty");
+        std::fs::create_dir_all(&empty).expect("empty");
+        let models = list_local(&own, &[missing, empty, PathBuf::new()]).await;
+        assert!(models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn splits_inside_an_extra_folder_are_grouped_too() {
+        let own = temp_dir("ext-split-own");
+        let extra = temp_dir("ext-split-extra");
+        touch(&extra.join("org/model/part-00001-of-00002.gguf"), 6);
+        touch(&extra.join("org/model/part-00002-of-00002.gguf"), 8);
+        let models = list_local(&own, std::slice::from_ref(&extra)).await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].parts.len(), 2);
+        assert_eq!(models[0].size_bytes, 14);
+        assert!(models[0].id.starts_with("ext0:org/model/"));
+    }
+
+    #[tokio::test]
     async fn list_local_sorts_by_repo_then_file() {
         let own = temp_dir("sorted");
         touch(&own.join("zeta/a.gguf"), 4);
