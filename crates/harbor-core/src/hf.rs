@@ -345,8 +345,8 @@ pub async fn catalog_with_fit(
             .as_ref()
             .map(|info| info.files.files.clone())
             .unwrap_or_default();
-        let best = catalog::pick_best_quant(&files, budget_gb, entry.prefer_quant.as_deref())
-            .cloned();
+        let best =
+            catalog::pick_best_quant(&files, budget_gb, entry.prefer_quant.as_deref()).cloned();
         out.push(CatalogItem {
             is_onnx: false,
             blurb_key,
@@ -598,7 +598,11 @@ mod tests {
             assert_eq!(item.blurb_key, format!("modelBlurb.{}", item.entry.repo));
             assert!(item.file.is_none(), "{} ohne Datei", item.entry.repo);
             assert!(item.fit.is_none(), "{} ohne Urteil", item.entry.repo);
-            assert!(item.downloads.is_none(), "{} ohne Downloads", item.entry.repo);
+            assert!(
+                item.downloads.is_none(),
+                "{} ohne Downloads",
+                item.entry.repo
+            );
             assert!(item.size_label.is_none(), "{} ohne Größe", item.entry.repo);
         }
         let order: Vec<&str> = items.iter().map(|item| item.entry.repo.as_str()).collect();
@@ -612,7 +616,8 @@ mod tests {
     #[tokio::test]
     async fn catalog_with_fit_sorts_fitting_models_first_despite_downloads() {
         let huge = r#"{"siblings":[{"rfilename":"model-q4_k_m.gguf","size":536870912000}],"downloads":999999}"#;
-        let small = r#"{"siblings":[{"rfilename":"model-Q4_K_M.gguf","size":8589934592}],"downloads":5}"#;
+        let small =
+            r#"{"siblings":[{"rfilename":"model-Q4_K_M.gguf","size":8589934592}],"downloads":5}"#;
         let base = serve(CATALOG_REQUESTS, move |target| {
             if target.contains("Qwen/Qwen2.5-0.5B-Instruct-GGUF") {
                 (200, huge.to_string())
@@ -628,7 +633,10 @@ mod tests {
 
         let fits = index_of(&items, "Qwen/Qwen3-8B-GGUF");
         let toobig = index_of(&items, "Qwen/Qwen2.5-0.5B-Instruct-GGUF");
-        assert!(fits < toobig, "passendes Modell trotz weniger Downloads zuerst");
+        assert!(
+            fits < toobig,
+            "passendes Modell trotz weniger Downloads zuerst"
+        );
 
         let small_item = &items[fits];
         assert_eq!(small_item.size_label.as_deref(), Some("8.00 GB"));
