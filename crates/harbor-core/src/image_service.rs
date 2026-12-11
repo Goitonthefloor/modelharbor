@@ -364,10 +364,7 @@ pub fn engine_logs(logs: Option<&Value>) -> Vec<String> {
     match arr {
         Some(items) => {
             let start = items.len().saturating_sub(40);
-            items[start..]
-                .iter()
-                .map(js_text)
-                .collect()
+            items[start..].iter().map(js_text).collect()
         }
         None => Vec::new(),
     }
@@ -470,8 +467,14 @@ pub fn public_job(job: Option<&Value>, activity: (Option<f64>, Option<String>)) 
 
     let mut out = Map::new();
     out.insert("id".into(), job.get("id").cloned().unwrap_or(Value::Null));
-    out.insert("state".into(), job.get("state").cloned().unwrap_or(Value::Null));
-    out.insert("phase".into(), job.get("phase").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "state".into(),
+        job.get("state").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "phase".into(),
+        job.get("phase").cloned().unwrap_or(Value::Null),
+    );
 
     // `Math.round(job.percent || 0)`
     let percent = job.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -483,18 +486,40 @@ pub fn public_job(job: Option<&Value>, activity: (Option<f64>, Option<String>)) 
     out.insert("index".into(), js_or_null(job.get("index")));
     out.insert("count".into(), js_or_null(job.get("count")));
 
-    out.insert("startedAt".into(), job.get("startedAt").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "startedAt".into(),
+        job.get("startedAt").cloned().unwrap_or(Value::Null),
+    );
     out.insert("finishedAt".into(), js_or_null(job.get("finishedAt")));
     out.insert("error".into(), js_or_null(job.get("error")));
-    out.insert("modelId".into(), job.get("modelId").cloned().unwrap_or(Value::Null));
-    out.insert("engineId".into(), job.get("engineId").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "modelId".into(),
+        job.get("modelId").cloned().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "engineId".into(),
+        job.get("engineId").cloned().unwrap_or(Value::Null),
+    );
 
-    out.insert("speed".into(), speed.map(Value::from).unwrap_or(Value::Null));
-    out.insert("lastLog".into(), last_log.map(Value::String).unwrap_or(Value::Null));
+    out.insert(
+        "speed".into(),
+        speed.map(Value::from).unwrap_or(Value::Null),
+    );
+    out.insert(
+        "lastLog".into(),
+        last_log.map(Value::String).unwrap_or(Value::Null),
+    );
 
     // `String(job.prompt || '').slice(0, 500)`
-    let prompt = job.get("prompt").filter(|v| js_truthy(v)).map(js_text).unwrap_or_default();
-    out.insert("prompt".into(), Value::String(prompt.chars().take(500).collect()));
+    let prompt = job
+        .get("prompt")
+        .filter(|v| js_truthy(v))
+        .map(js_text)
+        .unwrap_or_default();
+    out.insert(
+        "prompt".into(),
+        Value::String(prompt.chars().take(500).collect()),
+    );
 
     // `files: (job.files || []).map(...)`
     let files = job
@@ -505,10 +530,22 @@ pub fn public_job(job: Option<&Value>, activity: (Option<f64>, Option<String>)) 
                 .map(|file| {
                     let mut f = Map::new();
                     f.insert("id".into(), file.get("id").cloned().unwrap_or(Value::Null));
-                    f.insert("file".into(), file.get("file").cloned().unwrap_or(Value::Null));
-                    f.insert("width".into(), file.get("width").cloned().unwrap_or(Value::Null));
-                    f.insert("height".into(), file.get("height").cloned().unwrap_or(Value::Null));
-                    f.insert("seed".into(), file.get("seed").cloned().unwrap_or(Value::Null));
+                    f.insert(
+                        "file".into(),
+                        file.get("file").cloned().unwrap_or(Value::Null),
+                    );
+                    f.insert(
+                        "width".into(),
+                        file.get("width").cloned().unwrap_or(Value::Null),
+                    );
+                    f.insert(
+                        "height".into(),
+                        file.get("height").cloned().unwrap_or(Value::Null),
+                    );
+                    f.insert(
+                        "seed".into(),
+                        file.get("seed").cloned().unwrap_or(Value::Null),
+                    );
                     Value::Object(f)
                 })
                 .collect()
@@ -530,14 +567,20 @@ pub fn public_download(entry: Option<&Value>) -> Option<Value> {
     let entry = entry?;
 
     let mut out = Map::new();
-    out.insert("kind".into(), entry.get("kind").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "kind".into(),
+        entry.get("kind").cloned().unwrap_or(Value::Null),
+    );
     out.insert("engineId".into(), js_or_null(entry.get("engineId")));
     out.insert("modelId".into(), js_or_null(entry.get("modelId")));
     out.insert("file".into(), js_or_null(entry.get("file")));
     out.insert("phase".into(), js_or_null(entry.get("phase")));
 
     // `entry.received || 0`
-    let received = entry.get("received").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let received = entry
+        .get("received")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     out.insert("received".into(), Value::from(received));
 
     out.insert("total".into(), js_or_null(entry.get("total")));
@@ -563,11 +606,17 @@ pub fn public_download(entry: Option<&Value>) -> Option<Value> {
     out.insert("percent".into(), Value::from(percent.round()));
 
     // `entry.filesDone || 0`
-    let files_done = entry.get("filesDone").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let files_done = entry
+        .get("filesDone")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     out.insert("filesDone".into(), Value::from(files_done));
 
     // `entry.filesTotal || 0`
-    let files_total = entry.get("filesTotal").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let files_total = entry
+        .get("filesTotal")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     out.insert("filesTotal".into(), Value::from(files_total));
 
     // `entry.state || 'running'`
@@ -631,7 +680,10 @@ pub fn remove_engine_guard(
         let state = entry.get("state").and_then(|v| v.as_str());
         let kind = entry.get("kind").and_then(|v| v.as_str());
         let download_engine_id = entry.get("engineId").and_then(|v| v.as_str());
-        if state == Some("running") && kind == Some("engine") && download_engine_id == Some(engine_id) {
+        if state == Some("running")
+            && kind == Some("engine")
+            && download_engine_id == Some(engine_id)
+        {
             return Err(ImageServiceError::DownloadRunning);
         }
     }
@@ -680,33 +732,16 @@ pub fn normalize_comfy_params(raw: &Value) -> Value {
     let src = raw.as_object().cloned().unwrap_or_default();
     let ccfg = crate::image_logic::engine("comfyui");
 
-    let steps = clamp_number(
-        src.get("steps").and_then(|v| v.as_f64()),
-        1.0,
-        100.0,
-        20.0,
-    )
-    .round();
+    let steps = clamp_number(src.get("steps").and_then(|v| v.as_f64()), 1.0, 100.0, 20.0).round();
 
-    let cfg = (clamp_number(
-        src.get("cfg").and_then(|v| v.as_f64()),
-        0.0,
-        30.0,
-        7.0,
-    ) * 100.0)
+    let cfg = (clamp_number(src.get("cfg").and_then(|v| v.as_f64()), 0.0, 30.0, 7.0) * 100.0)
         .round()
         / 100.0;
 
     let width = snap_size(src.get("width").and_then(|v| v.as_f64()), 1024.0);
     let height = snap_size(src.get("height").and_then(|v| v.as_f64()), 1024.0);
 
-    let batch = clamp_number(
-        src.get("batch").and_then(|v| v.as_f64()),
-        1.0,
-        4.0,
-        1.0,
-    )
-    .round();
+    let batch = clamp_number(src.get("batch").and_then(|v| v.as_f64()), 1.0, 4.0, 1.0).round();
 
     let sampler = {
         let raw_sampler = src.get("sampler").map(js_text).unwrap_or_default();
@@ -1305,12 +1340,7 @@ mod tests {
 
     #[test]
     fn job_activity_extrahiert_speed_und_last_log() {
-        let logs = json!([
-            "Lade Modell...",
-            "12.5 it/s",
-            "Weiter...",
-            "8.3 it/s"
-        ]);
+        let logs = json!(["Lade Modell...", "12.5 it/s", "Weiter...", "8.3 it/s"]);
         let (speed, last_log) = job_activity(Some(&logs));
         assert_eq!(speed, Some(8.3));
         assert_eq!(last_log, Some("8.3 it/s".to_string()));
