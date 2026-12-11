@@ -94,6 +94,8 @@ pub struct EngineInfo {
     pub binary_names: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub asset: AssetTable,
+    /// Standard-URL für Remote-Engines (`ComfyUI`: `http://127.0.0.1:8188`).
+    pub default_url: Option<String>,
     pub supports: Supports,
     pub samplers: Vec<String>,
     pub schedulers: Vec<String>,
@@ -1547,6 +1549,100 @@ mod tests {
                 entry.content
             );
         }
+    }
+
+    /// Vollständigkeit des aus `electron/image-data.js` erzeugten Katalogs:
+    /// Inhalts-Konstanten, Engine-Reihenfolge und die Felder, die nur einzelne
+    /// Engines tragen (Default-URL, feste Schrittweite, Rastervielfache).
+    #[test]
+    fn engine_daten_entsprechen_dem_js_katalog() {
+        // CONTENT = { STANDARD: 'standard', UNCENSORED: 'uncensored' }
+        assert_eq!(
+            content().get("STANDARD").map(String::as_str),
+            Some("standard")
+        );
+        assert_eq!(
+            content().get("UNCENSORED").map(String::as_str),
+            Some("uncensored")
+        );
+        assert_eq!(content().len(), 2);
+
+        // ENGINE_IDS = ENGINES.map(entry => entry.id)
+        let ids: Vec<&str> = engine_ids().iter().map(String::as_str).collect();
+        let aus_engines: Vec<&str> = engines().iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, aus_engines);
+
+        let sd_cpp = engine("sd-cpp").expect("sd-cpp fehlt");
+        assert_eq!(sd_cpp.name, "stable-diffusion.cpp");
+        assert_eq!(sd_cpp.kind, "server");
+        assert_eq!(sd_cpp.approx_mb, Some(45.0));
+        assert_eq!(sd_cpp.binary_names, vec!["sd-server"]);
+        assert_eq!(
+            sd_cpp.samplers,
+            vec![
+                "euler",
+                "euler_a",
+                "heun",
+                "dpm2",
+                "dpm++2s_a",
+                "dpm++2m",
+                "dpm++2mv2",
+                "ipndm",
+                "ipndm_v",
+                "lcm",
+                "ddim_trailing",
+                "tcd",
+                "res_multistep",
+                "res_2s"
+            ]
+        );
+        assert_eq!(
+            sd_cpp.schedulers,
+            vec![
+                "discrete",
+                "karras",
+                "exponential",
+                "ays",
+                "gkd",
+                "sgm_uniform",
+                "simple",
+                "ddim_uniform"
+            ]
+        );
+        assert!(sd_cpp.supports.sampler && sd_cpp.supports.scheduler);
+        assert!(!sd_cpp.supports.img2img && !sd_cpp.supports.loras);
+        // Nur Remote-Engines tragen eine Default-URL.
+        assert_eq!(sd_cpp.default_url, None);
+        assert_eq!(sd_cpp.step_default, None);
+
+        let ncnn = engine("ncnn-h3").expect("ncnn-h3 fehlt");
+        assert_eq!(ncnn.kind, "cli");
+        assert_eq!(ncnn.binary_names, vec!["h3image-ncnn-vulkan", "h3img"]);
+        assert_eq!(ncnn.samplers, vec!["pdd"]);
+        assert_eq!(ncnn.schedulers, vec!["default"]);
+        assert_eq!(ncnn.step_default, Some(6.0));
+        assert!(ncnn.step_fixed);
+        assert_eq!(ncnn.size_multiple, Some(32.0));
+        assert_eq!(ncnn.rough_modes, vec!["0", "1", "2", "3"]);
+        assert!(!ncnn.supports.negative && !ncnn.supports.cfg);
+
+        let tela = engine("tela").expect("tela fehlt");
+        assert!(tela.samplers.is_empty() && tela.schedulers.is_empty());
+        assert_eq!(tela.step_default, Some(25.0));
+        assert!(!tela.step_fixed);
+        assert_eq!(tela.size_multiple, Some(64.0));
+        assert!(!tela.supports.batch && !tela.supports.n);
+
+        let comfy = engine("comfyui").expect("comfyui fehlt");
+        assert_eq!(comfy.kind, "remote");
+        assert_eq!(comfy.release_api, None);
+        assert_eq!(comfy.approx_mb, Some(0.0));
+        assert!(comfy.binary_names.is_empty());
+        assert_eq!(comfy.default_url.as_deref(), Some("http://127.0.0.1:8188"));
+        assert!(comfy.supports.sampler && comfy.supports.scheduler);
+        assert!(!comfy.supports.n && !comfy.supports.img2img);
+        assert_eq!(comfy.samplers.len(), 9);
+        assert_eq!(comfy.schedulers.len(), 6);
     }
 
     #[test]
