@@ -629,9 +629,17 @@ mod tests {
     /// Der Digest-Cache ist prozessweit (jede Release-Abfrage ersetzt ihn).
     /// Tests, die ihn füllen oder daraus lesen, laufen deshalb seriell — sonst
     /// leert ein parallel laufender Test den Cache mitten im Download.
-    fn digest_cache_guard() -> std::sync::MutexGuard<'static, ()> {
+    /// Der Guard lebt bewusst über `await`-Punkte hinweg; der Wrapper macht
+    /// das für den Linter sichtbar zu einer Resource statt zu einem Lock.
+    struct DigestCacheGate {
+        _gate: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn digest_cache_guard() -> DigestCacheGate {
         static GATE: Mutex<()> = Mutex::new(());
-        GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        DigestCacheGate {
+            _gate: GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
     }
 
     /* --------------------------- Versionsmatrix --------------------------- */

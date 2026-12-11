@@ -382,7 +382,7 @@ pub fn pick_registry_vram(gpu_name: &str, entries: &[RegistryVramEntry]) -> Opti
         if rank == 0 {
             continue;
         }
-        if rank > best_rank || (rank == best_rank && best.map_or(true, |b| bytes > b)) {
+        if rank > best_rank || (rank == best_rank && best.is_none_or(|b| bytes > b)) {
             best_rank = rank;
             best = Some(bytes);
         }
@@ -446,6 +446,450 @@ pub fn parse_number(s: Option<&str>) -> Option<f64> {
         head.to_string()
     };
     parseable.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/* ------------------------------------------------------------------ */
+/* Aggregation + Empfehlung                                            */
+/* ------------------------------------------------------------------ */
+
+/// Formatiert eine Byte-Zahl wie `formatBytes` in der JS-App.
+///
+/// `None`, `0`, `NaN` und unendliche Werte ergeben `None`. Ab 100 in der
+/// jeweiligen Einheit wird ganzzahlig gerundet, darunter mit einer
+/// Nachkommastelle; die Einheiten sind binär (1024er-Schritte).
+pub fn format_bytes(bytes: Option<f64>) -> Option<String> {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+
+    let mut v = bytes?;
+    if v == 0.0 || !v.is_finite() {
+        return None;
+    }
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    let text = if v >= 100.0 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    };
+    Some(format!("{text} {}", UNITS[unit]))
+}
+
+/// Gehört ein sysfs-Gerätepfad zur lspci-Adresse?
+///
+/// sysfs liefert die Adresse mit Domain (`0000:03:00.0`), lspci meist ohne
+/// (`03:00.0`). Fehlende oder leere Angaben ergeben `false`.
+pub fn pci_address_matches(device_path: Option<&str>, lspci_address: Option<&str>) -> bool {
+    let addr = lspci_address.unwrap_or("").to_lowercase();
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return false;
+    }
+    let path = device_path.unwrap_or("").to_lowercase();
+    let base = path.rsplit('/').next().unwrap_or("");
+
+    // Wie `/^[0-9a-f]{4}:/`: nur eine exakt vierteilige Hex-Domain abschneiden.
+    let bytes = base.as_bytes();
+    let short =
+        if bytes.len() >= 5 && bytes[4] == b':' && bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+            &base[5..]
+        } else {
+            base
+        };
+
+    short == addr || base == addr
+}
+
+/// Für die Backend-Empfehlung relevante Hardware-Merkmale.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareSummary {
+    /// Hersteller der erkannten GPUs (`NVIDIA`, `AMD`, `Intel`, `Apple`, …).
+    pub gpu_vendors: Vec<String>,
+    /// Hersteller der erkannten NPUs (z. B. `Intel`).
+    pub npu_vendors: Vec<String>,
+    /// ROCm ist auf dem System nutzbar (nur unter Linux relevant).
+    pub has_rocm: bool,
+}
+
+impl HardwareSummary {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn gpu(mut self, vendor: impl Into<String>) -> Self {
+        self.gpu_vendors.push(vendor.into());
+        self
+    }
+
+    #[must_use]
+    pub fn npu(mut self, vendor: impl Into<String>) -> Self {
+        self.npu_vendors.push(vendor.into());
+        self
+    }
+
+    #[must_use]
+    pub fn rocm(mut self, available: bool) -> Self {
+        self.has_rocm = available;
+        self
+    }
+}
+
+/// Ein vorgeschlagenes Backend.
+///
+/// `reason` ist ein i18n-Schlüssel (`reason.<plattform>.<variante>`), den die
+/// Oberfläche übersetzt — der Kern kennt keine Anzeigetexte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCandidate {
+    pub id: &'static str,
+    pub reason: &'static str,
+    pub priority: u32,
+    pub experimental: bool,
+}
+
+/// Ergebnis von [`recommend_backend`]: die erste Wahl plus alle Alternativen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendRecommendation {
+    pub primary: &'static str,
+    pub candidates: Vec<BackendCandidate>,
+}
+
+fn candidate(
+    id: &'static str,
+    reason: &'static str,
+    priority: u32,
+    experimental: bool,
+) -> BackendCandidate {
+    BackendCandidate {
+        id,
+        reason,
+        priority,
+        experimental,
+    }
+}
+
+/// Empfiehlt Ausführungs-Backends aus den erkannten Geräten.
+///
+/// Die Reihenfolge der Kandidaten ist die Empfehlung: nach Priorität
+/// absteigend sortiert (stabil) und je `id` auf den höchsten Eintrag
+/// reduziert. `platform` und `arch` entsprechen `process.platform` bzw.
+/// `process.arch` der JS-App.
+#[must_use]
+pub fn recommend_backend(
+    hw: &HardwareSummary,
+    platform: &str,
+    arch: &str,
+) -> BackendRecommendation {
+    let has = |vendor: &str| hw.gpu_vendors.iter().any(|g| g == vendor);
+    let has_nvidia = has("NVIDIA");
+    let has_amd = has("AMD");
+    let has_intel_gpu = has("Intel");
+    let has_apple = has("Apple");
+    let intel_npu = hw.npu_vendors.iter().any(|n| n == "Intel");
+
+    let mut candidates: Vec<BackendCandidate> = Vec::new();
+
+    if platform == "darwin" {
+        candidates.push(if arch == "arm64" || has_apple {
+            candidate("macos-arm64", "reason.darwin.apple", 100, false)
+        } else {
+            candidate("macos-x64", "reason.darwin.intel", 80, false)
+        });
+        let primary = candidates[0].id;
+        return BackendRecommendation {
+            primary,
+            candidates,
+        };
+    }
+
+    if platform == "win32" {
+        if has_nvidia {
+            candidates.push(candidate(
+                "win-cuda-12.4",
+                "reason.win.nvidiaCuda",
+                100,
+                false,
+            ));
+            candidates.push(candidate(
+                "win-vulkan",
+                "reason.win.vulkanNvidia",
+                60,
+                false,
+            ));
+        }
+        if has_amd {
+            candidates.push(candidate("win-vulkan", "reason.win.amdVulkan", 100, false));
+            candidates.push(candidate("win-rocm", "reason.win.amdRocm", 40, true));
+        }
+        if has_intel_gpu {
+            candidates.push(candidate("win-vulkan", "reason.win.intelVulkan", 90, false));
+            if intel_npu {
+                candidates.push(candidate("win-openvino", "reason.win.intelNpu", 30, true));
+            }
+        }
+        if !has_nvidia && !has_amd && !has_intel_gpu {
+            candidates.push(candidate("win-cpu-x64", "reason.win.noGpu", 50, false));
+        }
+        if arch == "arm64" {
+            candidates.push(candidate("win-cpu-arm64", "reason.win.armCpu", 70, false));
+            candidates.push(candidate(
+                "win-vulkan-arm64",
+                "reason.win.armVulkan",
+                60,
+                false,
+            ));
+        }
+        if !has_nvidia {
+            candidates.push(candidate(
+                "win-cuda-12.4",
+                "reason.win.cudaOption",
+                10,
+                false,
+            ));
+        }
+        if has_nvidia {
+            candidates.push(candidate(
+                "win-cpu-x64",
+                "reason.win.cpuFallback",
+                20,
+                false,
+            ));
+        }
+    }
+
+    if platform == "linux" {
+        if has_nvidia {
+            candidates.push(candidate(
+                "linux-cuda-12.8",
+                "reason.linux.nvidiaCuda",
+                100,
+                false,
+            ));
+            candidates.push(candidate(
+                "linux-vulkan",
+                "reason.linux.vulkanNvidia",
+                60,
+                false,
+            ));
+        }
+        if has_amd {
+            if hw.has_rocm {
+                candidates.push(candidate("linux-rocm", "reason.linux.amdRocm", 100, false));
+            } else {
+                candidates.push(candidate(
+                    "linux-vulkan",
+                    "reason.linux.amdVulkan",
+                    95,
+                    false,
+                ));
+            }
+        }
+        if has_intel_gpu {
+            candidates.push(candidate(
+                "linux-vulkan",
+                "reason.linux.intelVulkan",
+                90,
+                false,
+            ));
+            candidates.push(candidate(
+                "linux-sycl-fp16",
+                "reason.linux.intelSycl",
+                40,
+                true,
+            ));
+            if intel_npu {
+                candidates.push(candidate(
+                    "linux-openvino",
+                    "reason.linux.intelNpu",
+                    30,
+                    true,
+                ));
+            }
+        }
+        if !has_nvidia && !has_amd && !has_intel_gpu {
+            candidates.push(candidate("linux-cpu", "reason.linux.noGpu", 50, false));
+        }
+        if has_nvidia || has_amd {
+            candidates.push(candidate(
+                "linux-cpu",
+                "reason.linux.cpuFallback",
+                20,
+                false,
+            ));
+        }
+        if arch == "arm64" {
+            candidates.push(candidate(
+                "linux-cpu-arm64",
+                "reason.linux.armCpu",
+                80,
+                false,
+            ));
+            candidates.push(candidate(
+                "linux-vulkan-arm64",
+                "reason.linux.armVulkan",
+                60,
+                false,
+            ));
+        }
+    }
+
+    if candidates.is_empty() {
+        let id = if platform == "win32" {
+            "win-cpu-x64"
+        } else {
+            "linux-cpu"
+        };
+        candidates.push(candidate(id, "reason.fallback", 10, false));
+    }
+
+    // Wie `Array.prototype.sort` (stabil): höhere Priorität zuerst.
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.priority));
+
+    // Gleiche `id` behält den zuerst genannten, also den höchstprioren Eintrag.
+    let mut unique: Vec<BackendCandidate> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        if unique.iter().any(|u| u.id == c.id) {
+            continue;
+        }
+        unique.push(c);
+    }
+
+    let primary = unique[0].id;
+    BackendRecommendation {
+        primary,
+        candidates: unique,
+    }
+}
+
+#[cfg(test)]
+mod aggregation_tests {
+    use super::*;
+
+    fn gpus(vendors: &[&str]) -> HardwareSummary {
+        let mut hw = HardwareSummary::new();
+        for v in vendors {
+            hw = hw.gpu(*v);
+        }
+        hw
+    }
+
+    #[test]
+    fn format_bytes_uses_binary_units() {
+        assert_eq!(
+            format_bytes(Some(1_073_741_824.0)).as_deref(),
+            Some("1.0 GB")
+        );
+        assert_eq!(format_bytes(Some(1536.0)).as_deref(), Some("1.5 KB"));
+        assert_eq!(format_bytes(None), None);
+    }
+
+    #[test]
+    fn format_bytes_rejects_zero_and_non_finite() {
+        assert_eq!(format_bytes(Some(0.0)), None);
+        assert_eq!(format_bytes(Some(f64::NAN)), None);
+        assert_eq!(format_bytes(Some(f64::INFINITY)), None);
+        assert_eq!(format_bytes(Some(12.0)).as_deref(), Some("12.0 B"));
+        assert_eq!(format_bytes(Some(512.0)).as_deref(), Some("512 B"));
+        // Ab 100 ganzzahlig statt mit Nachkommastelle.
+        assert_eq!(format_bytes(Some(104_857_600.0)).as_deref(), Some("100 MB"));
+    }
+
+    const CARD: &str = "/sys/devices/pci0000:00/0000:00:03.1/0000:03:00.0";
+
+    #[test]
+    fn pci_address_matches_with_and_without_domain() {
+        assert!(pci_address_matches(Some(CARD), Some("03:00.0")));
+        assert!(pci_address_matches(Some(CARD), Some("0000:03:00.0")));
+        assert!(!pci_address_matches(Some(CARD), Some("01:00.0")));
+        assert!(!pci_address_matches(Some(CARD), Some("")));
+        assert!(!pci_address_matches(Some(""), Some("03:00.0")));
+        assert!(!pci_address_matches(None, None));
+    }
+
+    #[test]
+    fn nvidia_on_windows_recommends_cuda() {
+        let rec = recommend_backend(&gpus(&["NVIDIA"]), "win32", "x64");
+        assert_eq!(rec.primary, "win-cuda-12.4");
+        assert!(
+            rec.candidates.iter().any(|c| c.id == "win-vulkan"),
+            "Vulkan als Alternative"
+        );
+    }
+
+    #[test]
+    fn amd_on_windows_prefers_vulkan_with_experimental_rocm() {
+        let hw = gpus(&["AMD"]).rocm(true);
+        let rec = recommend_backend(&hw, "win32", "x64");
+        assert_eq!(rec.primary, "win-vulkan");
+        let rocm = rec.candidates.iter().find(|c| c.id == "win-rocm");
+        assert!(
+            rocm.is_some_and(|c| c.experimental),
+            "ROCm ist experimentell"
+        );
+    }
+
+    #[test]
+    fn amd_on_linux_uses_rocm_only_when_available() {
+        let with = recommend_backend(&gpus(&["AMD"]).rocm(true), "linux", "x64");
+        assert_eq!(with.primary, "linux-rocm");
+        let without = recommend_backend(&gpus(&["AMD"]).rocm(false), "linux", "x64");
+        assert_eq!(without.primary, "linux-vulkan");
+    }
+
+    #[test]
+    fn apple_silicon_gets_native_build() {
+        let rec = recommend_backend(&gpus(&["Apple"]), "darwin", "arm64");
+        assert_eq!(rec.primary, "macos-arm64");
+    }
+
+    #[test]
+    fn intel_mac_gets_x64_build() {
+        let rec = recommend_backend(&gpus(&["Intel"]), "darwin", "x64");
+        assert_eq!(rec.primary, "macos-x64");
+    }
+
+    #[test]
+    fn linux_without_gpu_falls_back_to_cpu() {
+        let rec = recommend_backend(&HardwareSummary::new(), "linux", "x64");
+        assert_eq!(rec.primary, "linux-cpu");
+    }
+
+    #[test]
+    fn intel_npu_offers_experimental_openvino_behind_the_gpu() {
+        let hw = gpus(&["Intel"]).npu("Intel");
+        let rec = recommend_backend(&hw, "win32", "x64");
+        assert_eq!(rec.primary, "win-vulkan");
+        let ov = rec.candidates.iter().find(|c| c.id == "win-openvino");
+        assert!(
+            ov.is_some_and(|c| c.experimental),
+            "OpenVINO wird als experimentelle Option gelistet"
+        );
+    }
+
+    #[test]
+    fn duplicate_backend_ids_keep_the_highest_priority_reason() {
+        // AMD und Intel erzeugen beide `win-vulkan`; AMD (100) gewinnt gegen Intel (90).
+        let rec = recommend_backend(&gpus(&["AMD", "Intel"]), "win32", "x64");
+        let vulkan: Vec<_> = rec
+            .candidates
+            .iter()
+            .filter(|c| c.id == "win-vulkan")
+            .collect();
+        assert_eq!(vulkan.len(), 1, "Vulkan steht genau einmal in der Liste");
+        assert_eq!(vulkan[0].priority, 100);
+        assert_eq!(vulkan[0].reason, "reason.win.amdVulkan");
+    }
+
+    #[test]
+    fn unknown_platform_uses_the_generic_fallback() {
+        let rec = recommend_backend(&gpus(&["NVIDIA"]), "freebsd", "x64");
+        assert_eq!(rec.primary, "linux-cpu");
+        assert_eq!(rec.candidates[0].reason, "reason.fallback");
+        assert_eq!(rec.candidates.len(), 1);
+    }
 }
 
 #[cfg(test)]

@@ -184,8 +184,8 @@ pub fn parse_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => match n.as_f64() {
-            Some(v) if v == 1.0 => Some(true),
-            Some(v) if v == 0.0 => Some(false),
+            Some(1.0) => Some(true),
+            Some(0.0) => Some(false),
             _ => None,
         },
         Value::String(s) => match s.trim().to_lowercase().as_str() {
@@ -218,7 +218,7 @@ pub fn normalize(patch: &Value) -> Overrides {
     };
     let get = |key: &str| map.get(key);
 
-    let mut set_num = |slot: &mut Option<i64>, key: &str, range: (f64, f64), round: bool| {
+    let set_num = |slot: &mut Option<i64>, key: &str, range: (f64, f64), round: bool| {
         if let Some(v) = get(key) {
             if is_unset(Some(v)) {
                 return;
@@ -952,8 +952,8 @@ mod tests {
         let global =
             json!({ "mlock": true, "noMmap": true, "batchSize": 1024, "threads": 8, "ctx": 4096 });
         let only_global = resolve(&global, &json!({}), &json!({}));
-        assert_eq!(only_global.mlock, true);
-        assert_eq!(only_global.no_mmap, true);
+        assert!(only_global.mlock);
+        assert!(only_global.no_mmap);
         assert_eq!(only_global.batch_size, Some(1024));
         assert_eq!(only_global.threads, Some(8));
         assert_eq!(only_global.ctx, 4096);
@@ -963,8 +963,8 @@ mod tests {
             &json!({ "mlock": false, "noMmap": "false", "batchSize": 512, "threads": 4 }),
             &json!({}),
         );
-        assert_eq!(model.mlock, false);
-        assert_eq!(model.no_mmap, false);
+        assert!(!model.mlock);
+        assert!(!model.no_mmap);
         assert_eq!(model.batch_size, Some(512));
         assert_eq!(model.threads, Some(4));
 
@@ -973,8 +973,8 @@ mod tests {
             &json!({ "mlock": false, "batchSize": 512 }),
             &json!({ "mlock": true, "noMmap": false, "batchSize": 256 }),
         );
-        assert_eq!(call.mlock, true);
-        assert_eq!(call.no_mmap, false);
+        assert!(call.mlock);
+        assert!(!call.no_mmap);
         assert_eq!(call.batch_size, Some(256));
 
         let empty = resolve(&json!({}), &json!({}), &json!({}));
@@ -998,7 +998,7 @@ mod tests {
             Some(1),
             "threads=0 clamps to the minimum, not dropped"
         );
-        assert_eq!(r.mlock, false, "unknown bool falls back to the default");
+        assert!(!r.mlock, "unknown bool falls back to the default");
     }
 
     /* --------------------------- F3: edge cases --------------------------- */
