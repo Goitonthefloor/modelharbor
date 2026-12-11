@@ -15,6 +15,7 @@ pub mod paths;
 pub mod presets;
 pub mod server_config;
 pub mod settings;
+pub mod updater;
 
 #[cfg(test)]
 mod tests {
