@@ -6,9 +6,8 @@
 //! Only OVERRIDES from defaults are stored: missing value = global setting or llama.cpp default.
 //! Pure logic + file persistence, no Electron — directly testable.
 
-use crate::kv::{is_quantized, kv_factor, CACHE_TYPES, DEFAULT_CACHE};
+use crate::kv::{is_quantized, CACHE_TYPES, DEFAULT_CACHE};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// Value ranges: [min, max]. Everything outside is clamped, not discarded.
 pub struct Limits;
@@ -754,8 +753,8 @@ mod tests {
             json!({ "mlock": true, "noMmap": true, "batchSize": 1024, "threads": 8, "ctx": 4096 });
 
         let nur_global = resolve(&global, &json!({}), &json!({}));
-        assert_eq!(nur_global.mlock, true, "mlock aus global");
-        assert_eq!(nur_global.no_mmap, true, "noMmap aus global");
+        assert!(nur_global.mlock, "mlock aus global");
+        assert!(nur_global.no_mmap, "noMmap aus global");
         assert_eq!(nur_global.batch_size, Some(1024), "batchSize aus global");
         assert_eq!(nur_global.threads, Some(8));
         assert_eq!(nur_global.ctx, 4096.0);
@@ -765,8 +764,8 @@ mod tests {
             &json!({ "mlock": false, "noMmap": "false", "batchSize": 512, "threads": 4 }),
             &json!({}),
         );
-        assert_eq!(modell.mlock, false);
-        assert_eq!(modell.no_mmap, false);
+        assert!(!modell.mlock);
+        assert!(!modell.no_mmap);
         assert_eq!(modell.batch_size, Some(512));
         assert_eq!(modell.threads, Some(4));
 
@@ -775,8 +774,8 @@ mod tests {
             &json!({ "mlock": false, "batchSize": 512 }),
             &json!({ "mlock": true, "noMmap": false, "batchSize": 256 }),
         );
-        assert_eq!(aufruf.mlock, true);
-        assert_eq!(aufruf.no_mmap, false);
+        assert!(aufruf.mlock);
+        assert!(!aufruf.no_mmap);
         assert_eq!(aufruf.batch_size, Some(256));
     }
 
@@ -795,10 +794,7 @@ mod tests {
             Some(1),
             "threads=0 wird auf das Minimum geklemmt, nicht verworfen"
         );
-        assert_eq!(
-            r.mlock, false,
-            "unbekannter Bool faellt auf den Standard zurueck"
-        );
+        assert!(!r.mlock, "unbekannter Bool faellt auf den Standard zurueck");
     }
 
     #[test]
