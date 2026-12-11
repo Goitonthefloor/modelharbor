@@ -17,6 +17,7 @@ pub mod gguf;
 pub mod hardware;
 pub mod integrity;
 pub mod kv;
+pub mod logging;
 pub mod model_settings;
 pub mod paths;
 pub mod presets;
