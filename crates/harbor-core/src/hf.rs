@@ -16,7 +16,10 @@ use std::time::Duration;
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::catalog::{self, HfModelSummary, HfSibling, ModelFiles, OnnxFile, SearchHit};
+use crate::catalog::{
+    self, CatalogEntry, FileGroup, Fit, FitHardware, HfModelSummary, HfSibling, ModelFiles,
+    OnnxFile, SearchHit,
+};
 
 /// Basis-URL der HuggingFace-API.
 pub const HF_BASE: &str = catalog::HF;
@@ -284,11 +287,99 @@ pub async fn search_models(
     Ok(catalog::merge_hits(gguf?, onnx.unwrap_or_default()))
 }
 
+/// Ein Katalog-Eintrag mit Dateien, Größe und Speicher-Urteil (`catalogWithFit`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogItem {
+    /// Verweis in den eingebetteten Katalog — kein Klon pro Abruf.
+    pub entry: &'static CatalogEntry,
+    pub is_onnx: bool,
+    /// i18n-Schlüssel des Kurztextes (`modelBlurb.<repo>`).
+    pub blurb_key: String,
+    /// Bester Quant fürs Budget (GGUF); ONNX-Einträge haben keine Einzeldatei.
+    pub file: Option<FileGroup>,
+    pub files: Vec<FileGroup>,
+    /// Dateien im ONNX-Ordner (0, wenn der Abruf scheiterte).
+    pub onnx_file_count: usize,
+    pub fit: Option<Fit>,
+    pub downloads: Option<i64>,
+    pub size_label: Option<String>,
+}
+
+/// Lädt den Katalog samt Dateien, Größe und Urteil.
+///
+/// `budget_gb` ist das Modell-Budget der Hardware-Erkennung (VRAM einer
+/// diskreten GPU, sonst ein RAM-Anteil). Abrufe laufen nacheinander wie im
+/// Original; ein gescheiterter Abruf lässt den Eintrag sichtbar, nur ohne
+/// Dateien. Sortiert wird „passende zuerst“, danach nach Downloads.
+pub async fn catalog_with_fit(
+    client: &Client,
+    base: &str,
+    hw: &FitHardware,
+    budget_gb: f64,
+) -> Vec<CatalogItem> {
+    let mut out = Vec::new();
+    for entry in catalog::catalog() {
+        let blurb_key = catalog::blurb_key(&entry.repo);
+        if entry.onnx {
+            let info = onnx_repo_files(client, base, &entry.repo, entry.onnx_sub.as_deref())
+                .await
+                .ok();
+            let size = info.as_ref().map_or(0, |info| info.size);
+            out.push(CatalogItem {
+                is_onnx: true,
+                blurb_key,
+                file: None,
+                files: Vec::new(),
+                onnx_file_count: info.as_ref().map_or(0, |info| info.files.len()),
+                fit: (size > 0).then(|| {
+                    catalog::evaluate_fit(size, "model.onnx", hw, Some(8192), (None, None))
+                }),
+                downloads: info.as_ref().map(|info| info.downloads),
+                size_label: (size > 0).then(|| catalog::size_label_gb(size)),
+                entry,
+            });
+            continue;
+        }
+        let info = repo_files(client, base, &entry.repo).await.ok();
+        let files = info
+            .as_ref()
+            .map(|info| info.files.files.clone())
+            .unwrap_or_default();
+        let best = catalog::pick_best_quant(&files, budget_gb, entry.prefer_quant.as_deref())
+            .cloned();
+        out.push(CatalogItem {
+            is_onnx: false,
+            blurb_key,
+            fit: best.as_ref().map(|file| {
+                catalog::evaluate_fit(file.size, &file.name, hw, Some(8192), (None, None))
+            }),
+            size_label: best
+                .as_ref()
+                .filter(|file| file.size > 0)
+                .map(|file| catalog::size_label_gb(file.size)),
+            file: best,
+            files,
+            onnx_file_count: 0,
+            downloads: info.as_ref().and_then(|info| info.downloads),
+            entry,
+        });
+    }
+    out.sort_by(|a, b| {
+        let rank_a = catalog::fit_rank(a.fit.as_ref().map(|fit| fit.verdict));
+        let rank_b = catalog::fit_rank(b.fit.as_ref().map(|fit| fit.verdict));
+        rank_a
+            .cmp(&rank_b)
+            .then(b.downloads.unwrap_or(0).cmp(&a.downloads.unwrap_or(0)))
+    });
+    out
+}
+
 /* -------------------------------- Tests -------------------------------- */
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Verdict;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -476,5 +567,127 @@ mod tests {
         let hits = search_models(&client(), &base, "x", 5).await.expect("gguf");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].repo, "org/a-GGUF");
+    }
+
+    /// Ein Abruf je Katalog-Eintrag — sonst hängen die Anfragen im Puffer.
+    const CATALOG_REQUESTS: usize = 20;
+
+    fn catalog_entry(repo: &str) -> &'static CatalogEntry {
+        catalog::catalog()
+            .iter()
+            .find(|entry| entry.repo == repo)
+            .expect("Katalog-Eintrag fehlt")
+    }
+
+    fn index_of(items: &[CatalogItem], repo: &str) -> usize {
+        items
+            .iter()
+            .position(|item| item.entry.repo == repo)
+            .expect("Eintrag fehlt in der Liste")
+    }
+
+    #[tokio::test]
+    async fn catalog_with_fit_keeps_every_entry_when_the_api_fails() {
+        let base = serve(CATALOG_REQUESTS, |_| (500, "{}".to_string())).await;
+        let hw = FitHardware::new().gpu("RTX 4070", 12.0).total_mem_gb(32.0);
+        let items = catalog_with_fit(&client(), &base, &hw, 12.0).await;
+
+        assert_eq!(items.len(), catalog::catalog().len());
+        assert_eq!(items.len(), CATALOG_REQUESTS);
+        for item in &items {
+            assert_eq!(item.blurb_key, format!("modelBlurb.{}", item.entry.repo));
+            assert!(item.file.is_none(), "{} ohne Datei", item.entry.repo);
+            assert!(item.fit.is_none(), "{} ohne Urteil", item.entry.repo);
+            assert!(item.downloads.is_none(), "{} ohne Downloads", item.entry.repo);
+            assert!(item.size_label.is_none(), "{} ohne Größe", item.entry.repo);
+        }
+        let order: Vec<&str> = items.iter().map(|item| item.entry.repo.as_str()).collect();
+        let expected: Vec<&str> = catalog::catalog()
+            .iter()
+            .map(|entry| entry.repo.as_str())
+            .collect();
+        assert_eq!(order, expected, "ohne Urteil bleibt die Katalogfolge");
+    }
+
+    #[tokio::test]
+    async fn catalog_with_fit_sorts_fitting_models_first_despite_downloads() {
+        let huge = r#"{"siblings":[{"rfilename":"model-q4_k_m.gguf","size":536870912000}],"downloads":999999}"#;
+        let small = r#"{"siblings":[{"rfilename":"model-Q4_K_M.gguf","size":8589934592}],"downloads":5}"#;
+        let base = serve(CATALOG_REQUESTS, move |target| {
+            if target.contains("Qwen/Qwen2.5-0.5B-Instruct-GGUF") {
+                (200, huge.to_string())
+            } else if target.contains("Qwen/Qwen3-8B-GGUF") {
+                (200, small.to_string())
+            } else {
+                (500, "{}".to_string())
+            }
+        })
+        .await;
+        let hw = FitHardware::new().gpu("RTX 4070", 48.0).total_mem_gb(32.0);
+        let items = catalog_with_fit(&client(), &base, &hw, 48.0).await;
+
+        let fits = index_of(&items, "Qwen/Qwen3-8B-GGUF");
+        let toobig = index_of(&items, "Qwen/Qwen2.5-0.5B-Instruct-GGUF");
+        assert!(fits < toobig, "passendes Modell trotz weniger Downloads zuerst");
+
+        let small_item = &items[fits];
+        assert_eq!(small_item.size_label.as_deref(), Some("8.00 GB"));
+        assert_eq!(small_item.downloads, Some(5));
+        assert_eq!(small_item.files.len(), 1);
+        assert_eq!(small_item.onnx_file_count, 0);
+        assert!(!small_item.is_onnx);
+        assert_eq!(
+            small_item.fit.as_ref().map(|fit| fit.verdict),
+            Some(Verdict::Gpu)
+        );
+        assert_eq!(
+            small_item.file.as_ref().map(|file| file.name.as_str()),
+            Some("model-Q4_K_M.gguf")
+        );
+
+        let huge_item = &items[toobig];
+        assert_eq!(huge_item.size_label.as_deref(), Some("500.00 GB"));
+        assert_eq!(huge_item.downloads, Some(999_999));
+        assert_eq!(
+            huge_item.fit.as_ref().map(|fit| fit.verdict),
+            Some(Verdict::TooBig)
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_with_fit_reads_onnx_folders_without_a_single_file() {
+        let sub = "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4";
+        let body = format!(
+            r#"{{"siblings":[
+                {{"rfilename":"{sub}/model.onnx","size":2100000000}},
+                {{"rfilename":"{sub}/genai_config.json","size":1000}},
+                {{"rfilename":"cpu_and_mobile/other-version/model.onnx","size":900}},
+                {{"rfilename":"README.md","size":3}}
+            ],"downloads":11,"likes":2}}"#
+        );
+        let repo = "microsoft/Phi-3-mini-4k-instruct-onnx";
+        let base = serve(CATALOG_REQUESTS, move |target| {
+            if target.contains(repo) {
+                (200, body.clone())
+            } else {
+                (500, "{}".to_string())
+            }
+        })
+        .await;
+        let hw = FitHardware::new().gpu("RTX 4070", 48.0).total_mem_gb(32.0);
+        let items = catalog_with_fit(&client(), &base, &hw, 48.0).await;
+        let item = &items[index_of(&items, repo)];
+
+        assert!(item.is_onnx);
+        assert!(
+            std::ptr::eq(item.entry, catalog_entry(repo)),
+            "Eintrag zeigt auf den eingebetteten Katalog"
+        );
+        assert!(item.file.is_none(), "ONNX lädt einen Ordner, keine Datei");
+        assert!(item.files.is_empty());
+        assert_eq!(item.onnx_file_count, 2, "nur der Unterordner zählt");
+        assert_eq!(item.size_label.as_deref(), Some("1.96 GB"));
+        assert_eq!(item.downloads, Some(11));
+        assert_eq!(item.fit.as_ref().map(|fit| fit.verdict), Some(Verdict::Gpu));
     }
 }
