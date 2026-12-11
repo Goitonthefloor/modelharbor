@@ -1,0 +1,217 @@
+[
+  {
+    "repo": "ggml-org/gemma-3-1b-it-GGUF",
+    "name": "Gemma 3 1B",
+    "params": "1B",
+    "family": "Gemma",
+    "tag": "Einsteiger",
+    "blurb": "Läuft auf praktisch jeder Hardware. Ideal zum Ausprobieren.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 0
+  },
+  {
+    "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    "name": "Qwen 2.5 0.5B",
+    "params": "0.5B",
+    "family": "Qwen",
+    "tag": "Winzig",
+    "blurb": "Sehr klein und schnell — gut für schwache Geräte und Tests.",
+    "preferQuant": "q4_k_m",
+    "minGB": 0
+  },
+  {
+    "repo": "Qwen/Qwen3-1.7B-GGUF",
+    "name": "Qwen 3 1.7B",
+    "params": "1.7B",
+    "family": "Qwen",
+    "tag": "Klein",
+    "blurb": "Kompakt mit Denk-Modus. Solide für 4–8 GB VRAM.",
+    "preferQuant": "Q8_0",
+    "minGB": 0
+  },
+  {
+    "repo": "Qwen/Qwen3-4B-GGUF",
+    "name": "Qwen 3 4B",
+    "params": "4B",
+    "family": "Qwen",
+    "tag": "Allrounder",
+    "blurb": "Bester Kompromiss aus Qualität und Größe für 8-GB-Grafikkarten.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 0
+  },
+  {
+    "repo": "Qwen/Qwen3-8B-GGUF",
+    "name": "Qwen 3 8B",
+    "params": "8B",
+    "family": "Qwen",
+    "tag": "Allrounder",
+    "blurb": "Der Standard für 12-GB-Karten. Starkes Deutsch, gutes Reasoning.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 0
+  },
+  {
+    "repo": "Qwen/Qwen3-14B-GGUF",
+    "name": "Qwen 3 14B",
+    "params": "14B",
+    "family": "Qwen",
+    "tag": "Qualität",
+    "blurb": "Deutlich stärker — braucht 12–16 GB VRAM oder viel RAM.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 8
+  },
+  {
+    "repo": "Qwen/Qwen3-30B-A3B-GGUF",
+    "name": "Qwen 3 30B-A3B",
+    "params": "30B (MoE, 3B aktiv)",
+    "family": "Qwen",
+    "tag": "MoE",
+    "blurb": "Große Qualität, aber nur 3B Parameter pro Token aktiv — schnell, wenn es in den Speicher passt.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 16
+  },
+  {
+    "repo": "unsloth/Llama-3.2-3B-Instruct-GGUF",
+    "name": "Llama 3.2 3B",
+    "params": "3B",
+    "family": "Llama",
+    "tag": "Klein",
+    "blurb": "Meta-Llama, kompakt und flott. Gute Alternative zu Qwen 3 4B.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 0
+  },
+  {
+    "repo": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+    "name": "Llama 3.1 8B",
+    "params": "8B",
+    "family": "Llama",
+    "tag": "Allrounder",
+    "blurb": "Der Klassiker unter den offenen 8B-Modellen.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 6
+  },
+  {
+    "repo": "google/gemma-3-4b-it-qat-q4_0-gguf",
+    "name": "Gemma 3 4B (QAT)",
+    "params": "4B",
+    "family": "Gemma",
+    "tag": "Klein",
+    "blurb": "Von Google quantisiert (QAT) — gute Qualität bei nur 2,9 GB.",
+    "preferQuant": "q4_0",
+    "minGB": 0
+  },
+  {
+    "repo": "google/gemma-3-12b-it-qat-q4_0-gguf",
+    "name": "Gemma 3 12B (QAT)",
+    "params": "12B",
+    "family": "Gemma",
+    "tag": "Qualität",
+    "blurb": "Googles 12B-Klasse, QAT-quantisiert auf 7,5 GB.",
+    "preferQuant": "q4_0",
+    "minGB": 8
+  },
+  {
+    "repo": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+    "name": "Qwen 2.5 Coder 7B",
+    "params": "7B",
+    "family": "Qwen",
+    "tag": "Code",
+    "blurb": "Spezialisiert auf Programmierung — mit dem Preset „Code“ kombinieren.",
+    "preferQuant": "q4_k_m",
+    "minGB": 6
+  },
+  {
+    "repo": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+    "name": "Mistral 7B Instruct v0.3",
+    "params": "7B",
+    "family": "Mistral",
+    "tag": "Klassiker",
+    "blurb": "Solides Allzweckmodell mit gutem Englisch.",
+    "preferQuant": "Q4_K_M",
+    "minGB": 6
+  },
+  {
+    "repo": "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+    "name": "DeepSeek R1 Distill 7B",
+    "params": "7B",
+    "family": "DeepSeek",
+    "tag": "Reasoning",
+    "blurb": "Denkt in Schritten — stark bei Mathe und Logik, langsamer im Alltag.",
+    "preferQuant": "Q5_K_M",
+    "minGB": 6
+  },
+  {
+    "repo": "microsoft/Phi-3-mini-4k-instruct-onnx",
+    "name": "Phi-3 Mini 4K",
+    "params": "3.8B",
+    "family": "Phi",
+    "tag": "NPU/ONNX",
+    "onnx": true,
+    "onnxSub": "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4",
+    "blurb": "OGA-nativ (GenAI). Der Start-Hebel für ONNX/NPU.",
+    "preferQuant": null,
+    "minGB": 0
+  },
+  {
+    "repo": "microsoft/Phi-4-mini-instruct-onnx",
+    "name": "Phi-4 Mini",
+    "params": "3.8B",
+    "family": "Phi",
+    "tag": "NPU/ONNX",
+    "onnx": true,
+    "onnxSub": "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4",
+    "blurb": "Aktuelles Phi, OGA-int4 für CPU/NPU.",
+    "preferQuant": null,
+    "minGB": 0
+  },
+  {
+    "repo": "onnx-community/Llama-3.2-1B-ONNX",
+    "name": "Llama 3.2 1B",
+    "params": "1B",
+    "family": "Llama",
+    "tag": "NPU/ONNX",
+    "onnx": true,
+    "onnxSub": "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4",
+    "blurb": "Kleinstes OGA-Modell — läuft überall, auch auf der NPU.",
+    "preferQuant": null,
+    "minGB": 0
+  },
+  {
+    "repo": "amd/Qwen3.5_9B_rai_1.9.0_npu",
+    "name": "Qwen 3.5 9B (Ryzen AI)",
+    "params": "9B",
+    "family": "Qwen",
+    "tag": "Ryzen AI",
+    "onnx": true,
+    "onnxSub": null,
+    "rai": true,
+    "blurb": "AMD-Ryzen-AI-Build (RAI 1.9.0) für NPU/iGPU — genai_config.json im Root, ~15 GB Ordner-Download.",
+    "preferQuant": null,
+    "minGB": 21
+  },
+  {
+    "repo": "amd/Qwen3-8B-awq-quant-onnx-hybrid",
+    "name": "Qwen 3 8B (Ryzen AI)",
+    "params": "8B",
+    "family": "Qwen",
+    "tag": "Ryzen AI",
+    "onnx": true,
+    "onnxSub": null,
+    "rai": true,
+    "blurb": "AMD-ONNX-Build für Ryzen AI (Hybrid aus NPU und iGPU/CPU), ~8,8 GB Ordner-Download.",
+    "preferQuant": null,
+    "minGB": 9
+  },
+  {
+    "repo": "amd/Phi-4-mini-instruct-onnx-ryzenai-hybrid",
+    "name": "Phi-4 Mini (Ryzen AI)",
+    "params": "3.8B",
+    "family": "Phi",
+    "tag": "Ryzen AI",
+    "onnx": true,
+    "onnxSub": null,
+    "rai": true,
+    "blurb": "Kompakter Ryzen-AI-Hybrid-Build von Phi-4 Mini — kleinster Einstieg in NPU-Beschleunigung.",
+    "preferQuant": null,
+    "minGB": 6
+  }
+]

@@ -14,9 +14,10 @@
 //! Kernregel: Begründungen und Labels sind i18n-Schlüssel, keine Anzeigetexte.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::kv::kv_factor;
 
@@ -1267,5 +1268,339 @@ mod tests {
         assert_eq!(bytes_from_size_entry(&with_lfs), 42);
         assert_eq!(bytes_from_size_entry(&HfSibling::default()), 0);
         assert_eq!(bytes_from_size_entry(&sibling("a.gguf", 7)), 7);
+    }
+}
+
+/* ------------------------------- Katalog ------------------------------- */
+
+/// Kuratierter Katalog, 1:1 aus `electron/models.js` übernommen
+/// (`assets/catalog.json`, nur live verifizierte Repos).
+static CATALOG_JSON: &str = include_str!("../assets/catalog.json");
+
+/// Ein Katalogeintrag.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    pub repo: String,
+    pub name: String,
+    pub params: String,
+    pub family: String,
+    pub tag: String,
+    /// Standardtext; die UI überschreibt ihn mit [`blurb_key`].
+    pub blurb: String,
+    /// Wunsch-Quantisierung beim Datei-Download.
+    #[serde(default)]
+    pub prefer_quant: Option<String>,
+    /// Kleinste brauchbare Modelldatei in GB (0 = egal).
+    #[serde(default)]
+    pub min_gb: f64,
+    /// ONNX-/OGA-Eintrag: Ordner-Download statt Einzeldatei.
+    #[serde(default)]
+    pub onnx: bool,
+    /// Unterordner im Repo; `None` = Repo-Root.
+    #[serde(default)]
+    pub onnx_sub: Option<String>,
+    /// AMD Ryzen AI (NPU).
+    #[serde(default)]
+    pub rai: bool,
+}
+
+/// Der kuratierte Katalog (20 Einträge).
+#[must_use]
+pub fn catalog() -> &'static [CatalogEntry] {
+    static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
+        serde_json::from_str(CATALOG_JSON).expect("embedded catalog.json is valid")
+    });
+    &CATALOG
+}
+
+/// i18n-Schlüssel des Katalogtexts — die UI überschreibt damit [`CatalogEntry::blurb`].
+#[must_use]
+pub fn blurb_key(repo: &str) -> String {
+    format!("modelBlurb.{repo}")
+}
+
+/// Repos mit ONNX-/NPU-Muster im Namen (`…-onnx-ryzenai-npu`, `…-onnx-hybrid`).
+static ONNX_REPO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[-_.])(?:onnx|ryzenai|rai|npu|oga|genai)(?:[-_.]|$)")
+        .expect("onnx repo re")
+});
+
+/// Tags, die einen GGUF-Treffer kennzeichnen.
+static GGUF_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)gguf|q\d|awq|gptq|mlx|it$|instruct").expect("gguf tag re"));
+
+/// Tags, die einen ONNX-/NPU-Treffer kennzeichnen.
+static ONNX_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)onnx|ryzenai|npu|hybrid|rai").expect("onnx tag re"));
+
+/// Höchstens so viele Tags pro Treffer zeigt die UI.
+pub const SEARCH_TAG_LIMIT: usize = 6;
+
+/// Trifft ein Repo das ONNX-/NPU-Muster?
+#[must_use]
+pub fn is_onnx_repo(id: &str) -> bool {
+    ONNX_REPO_RE.is_match(id)
+}
+
+fn pick_tags(tags: &[String], re: &Regex) -> Vec<String> {
+    tags.iter()
+        .filter(|tag| re.is_match(tag))
+        .take(SEARCH_TAG_LIMIT)
+        .cloned()
+        .collect()
+}
+
+/// GGUF-relevante Tags eines Treffers.
+#[must_use]
+pub fn gguf_tags(tags: &[String]) -> Vec<String> {
+    pick_tags(tags, &GGUF_TAG_RE)
+}
+
+/// ONNX-/NPU-relevante Tags eines Treffers.
+#[must_use]
+pub fn onnx_tags(tags: &[String]) -> Vec<String> {
+    pick_tags(tags, &ONNX_TAG_RE)
+}
+
+/// Roh-Treffer der HF-Suche (`GET /api/models?search=…`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct HfModelSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub downloads: Option<i64>,
+    #[serde(default)]
+    pub likes: Option<i64>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Ein Suchtreffer, wie ihn die UI erwartet.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub repo: String,
+    pub downloads: i64,
+    pub likes: i64,
+    pub last_modified: Option<String>,
+    pub onnx: bool,
+    pub onnx_sub: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Projektion der GGUF-Suche: jeder Treffer mit `id` zählt.
+#[must_use]
+pub fn gguf_hits(list: &[HfModelSummary]) -> Vec<SearchHit> {
+    list.iter()
+        .filter(|model| !model.id.is_empty())
+        .map(|model| SearchHit {
+            repo: model.id.clone(),
+            downloads: model.downloads.unwrap_or(0),
+            likes: model.likes.unwrap_or(0),
+            last_modified: model.last_modified.clone(),
+            onnx: false,
+            onnx_sub: None,
+            tags: gguf_tags(&model.tags),
+        })
+        .collect()
+}
+
+/// Projektion der ONNX-Suche: nur Repos mit ONNX-/NPU-Muster, höchstens `limit`.
+#[must_use]
+pub fn onnx_hits(list: &[HfModelSummary], limit: usize) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    for model in list {
+        if model.id.is_empty() || !is_onnx_repo(&model.id) {
+            continue;
+        }
+        out.push(SearchHit {
+            repo: model.id.clone(),
+            downloads: model.downloads.unwrap_or(0),
+            likes: model.likes.unwrap_or(0),
+            last_modified: model.last_modified.clone(),
+            onnx: true,
+            // Unbekannt: der komplette Repo-Ordner wird geladen.
+            onnx_sub: None,
+            tags: onnx_tags(&model.tags),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Zusammenführung beider Suchen: GGUF zuerst, ONNX-Treffer ohne Dubletten.
+#[must_use]
+pub fn merge_hits(gguf: Vec<SearchHit>, onnx: Vec<SearchHit>) -> Vec<SearchHit> {
+    let seen: std::collections::HashSet<String> = gguf.iter().map(|hit| hit.repo.clone()).collect();
+    let mut out = gguf;
+    out.extend(onnx.into_iter().filter(|hit| !seen.contains(&hit.repo)));
+    out
+}
+
+/// Rang für die Katalog-Sortierung: passende Modelle zuerst, Einträge ohne
+/// Fit-Check zuletzt.
+#[must_use]
+pub fn fit_rank(verdict: Option<Verdict>) -> u8 {
+    match verdict {
+        Some(Verdict::Gpu) => 0,
+        Some(Verdict::Hybrid) => 1,
+        Some(Verdict::Ram) => 2,
+        Some(Verdict::TooBig) => 3,
+        None => 4,
+    }
+}
+
+/// `${(size / 1073741824).toFixed(2)} GB`.
+#[must_use]
+pub fn size_label_gb(size: u64) -> String {
+    format!("{:.2} GB", size as f64 / 1_073_741_824.0)
+}
+
+/* ---------------------------- Katalog-Tests ---------------------------- */
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn the_curated_catalog_is_embedded_verbatim() {
+        let entries = catalog();
+        assert_eq!(entries.len(), 20);
+        let first = &entries[0];
+        assert_eq!(first.repo, "ggml-org/gemma-3-1b-it-GGUF");
+        assert_eq!(first.name, "Gemma 3 1B");
+        assert_eq!(first.min_gb, 0.0);
+        assert!(first
+            .blurb
+            .starts_with("Läuft auf praktisch jeder Hardware"));
+        assert_eq!(first.prefer_quant.as_deref(), Some("Q4_K_M"));
+    }
+
+    #[test]
+    fn onnx_entries_are_flagged_and_carry_their_subfolder() {
+        let entries = catalog();
+        let onnx: Vec<&CatalogEntry> = entries.iter().filter(|entry| entry.onnx).collect();
+        assert_eq!(onnx.len(), 6);
+        assert!(onnx
+            .iter()
+            .any(|entry| entry.repo == "microsoft/Phi-4-mini-instruct-onnx"));
+        assert!(onnx
+            .iter()
+            .any(|entry| entry.rai && entry.repo.contains("ryzenai")));
+        assert_eq!(
+            blurb_key("ggml-org/gemma-3-1b-it-GGUF"),
+            "modelBlurb.ggml-org/gemma-3-1b-it-GGUF"
+        );
+    }
+
+    #[test]
+    fn onnx_repos_are_recognised_by_name() {
+        assert!(is_onnx_repo("amd/Qwen3-8B-awq-quant-onnx-hybrid"));
+        assert!(is_onnx_repo("microsoft/Phi-3-mini-4k-instruct-onnx"));
+        assert!(is_onnx_repo("onnx-community/Llama-3.2-1B-ONNX"));
+        assert!(is_onnx_repo("org/model-ryzenai-npu"));
+        assert!(!is_onnx_repo("ggml-org/gemma-3-1b-it-GGUF"));
+        assert!(!is_onnx_repo("TheBloke/Mistral-7B-Instruct-v0.2-GGUF"));
+    }
+
+    #[test]
+    fn tag_filters_keep_the_order_and_stop_at_six() {
+        let tags: Vec<String> = [
+            "gguf",
+            "text-generation",
+            "q4_k_m",
+            "instruct",
+            "safetensors",
+            "conversational",
+            "it",
+        ]
+        .iter()
+        .map(|tag| (*tag).to_string())
+        .collect();
+        assert_eq!(gguf_tags(&tags), vec!["gguf", "q4_k_m", "instruct", "it"]);
+        let onnx: Vec<String> = ["onnx", "npu", "audio", "hybrid"]
+            .iter()
+            .map(|tag| (*tag).to_string())
+            .collect();
+        assert_eq!(onnx_tags(&onnx), vec!["onnx", "npu", "hybrid"]);
+    }
+
+    #[test]
+    fn gguf_hits_map_absent_numbers_to_zero() {
+        let list = vec![
+            HfModelSummary {
+                id: "org/a-GGUF".into(),
+                downloads: Some(42),
+                likes: None,
+                last_modified: Some("2026-12-01T00:00:00.000Z".into()),
+                tags: vec!["gguf".into()],
+            },
+            HfModelSummary::default(),
+        ];
+        let hits = gguf_hits(&list);
+        assert_eq!(hits.len(), 1, "Treffer ohne id entfallen");
+        assert_eq!(hits[0].downloads, 42);
+        assert_eq!(hits[0].likes, 0);
+        assert!(!hits[0].onnx);
+        assert_eq!(hits[0].onnx_sub, None);
+        assert_eq!(hits[0].tags, vec!["gguf"]);
+    }
+
+    #[test]
+    fn onnx_hits_filter_by_name_and_respect_the_limit() {
+        let list: Vec<HfModelSummary> = ["a/one-onnx", "b/plain-gguf", "c/two-npu", "d/three-onnx"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| HfModelSummary {
+                id: (*id).to_string(),
+                downloads: Some(index as i64),
+                ..HfModelSummary::default()
+            })
+            .collect();
+        let hits = onnx_hits(&list, 10);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|hit| hit.onnx && hit.onnx_sub.is_none()));
+        assert_eq!(onnx_hits(&list, 1).len(), 1);
+    }
+
+    #[test]
+    fn merge_keeps_gguf_first_and_drops_duplicates() {
+        let hit = |repo: &str, onnx: bool| SearchHit {
+            repo: repo.into(),
+            downloads: 0,
+            likes: 0,
+            last_modified: None,
+            onnx,
+            onnx_sub: None,
+            tags: Vec::new(),
+        };
+        let merged = merge_hits(
+            vec![hit("org/a", false)],
+            vec![hit("org/a", true), hit("org/b", true)],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].repo, "org/a");
+        assert!(!merged[0].onnx, "GGUF-Eintrag gewinnt");
+        assert_eq!(merged[1].repo, "org/b");
+    }
+
+    #[test]
+    fn fit_rank_sorts_matching_models_first() {
+        assert!(fit_rank(Some(Verdict::Gpu)) < fit_rank(Some(Verdict::Hybrid)));
+        assert!(fit_rank(Some(Verdict::Hybrid)) < fit_rank(Some(Verdict::Ram)));
+        assert!(fit_rank(Some(Verdict::Ram)) < fit_rank(Some(Verdict::TooBig)));
+        assert!(fit_rank(Some(Verdict::TooBig)) < fit_rank(None));
+    }
+
+    #[test]
+    fn size_labels_use_two_decimals() {
+        assert_eq!(size_label_gb(0), "0.00 GB");
+        assert_eq!(size_label_gb(1_073_741_824), "1.00 GB");
+        assert_eq!(size_label_gb(4_700_000_000), "4.38 GB");
     }
 }
