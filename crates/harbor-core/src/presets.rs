@@ -6,12 +6,12 @@
 //! deterministic and mirrors the JS original so the produced argv stays
 //! byte-identical.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Sampling configuration. Every field is optional because presets only set
 /// the knobs they actually care about; the arg builder fills the documented
 /// defaults where the JS original did (`?? 1.75` and friends).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sampling {
     #[serde(skip_serializing_if = "Option::is_none")]

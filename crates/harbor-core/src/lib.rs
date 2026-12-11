@@ -21,6 +21,7 @@ pub mod logging;
 pub mod model_settings;
 pub mod paths;
 pub mod presets;
+pub mod runtime;
 pub mod server_config;
 pub mod settings;
 pub mod updater;
