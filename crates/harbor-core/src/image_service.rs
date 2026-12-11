@@ -439,7 +439,7 @@ fn extract_it_per_second(line: &str) -> Option<String> {
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
             }
-            if j + 4 <= chars.len() && &chars[j..j + 4] == &['i', 't', '/', 's'] {
+            if j + 4 <= chars.len() && chars[j..j + 4] == ['i', 't', '/', 's'] {
                 return Some(result);
             }
             result.clear();
@@ -1421,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn public_download_überschreibt_doneBytes_nicht_wenn_gesetzt() {
+    fn public_download_überschreibt_done_bytes_nicht_wenn_gesetzt() {
         let entry = json!({
             "kind": "model",
             "received": 1024,

@@ -790,11 +790,10 @@ impl EngineError {
                 arch,
             } => Some(json!({ "name": name, "platform": platform, "arch": arch })),
             EngineError::Download(err) => err.params(),
-            EngineError::Integrity(err) => match err {
-                IntegrityError::DigestMissing { file }
-                | IntegrityError::DigestMismatch { file } => Some(json!({ "file": file })),
-                _ => None,
-            },
+            EngineError::Integrity(
+                IntegrityError::DigestMissing { file } | IntegrityError::DigestMismatch { file },
+            ) => Some(json!({ "file": file })),
+            EngineError::Integrity(_) => None,
             EngineError::Archive(err) => {
                 let mut map = serde_json::Map::new();
                 for (key, value) in err.detail() {
