@@ -33,6 +33,12 @@ pub enum ImageServiceError {
     InvalidPath,
     /// ComfyUI-URL ist kein `http:`/`https:`-Ziel (`img.error.comfyUrl`).
     InvalidComfyUrl,
+    /// Ein Download läuft bereits (`img.error.downloadRunning`).
+    DownloadRunning,
+    /// Die Engine wird gerade verwendet (`img.error.engineInUse`).
+    EngineInUse,
+    /// Das Modell ist geladen und muss erst entladen werden (`img.error.modelLoaded`).
+    ModelLoaded,
 }
 
 impl ImageServiceError {
@@ -41,6 +47,9 @@ impl ImageServiceError {
         match self {
             ImageServiceError::InvalidPath => "error.invalidPath",
             ImageServiceError::InvalidComfyUrl => "img.error.comfyUrl",
+            ImageServiceError::DownloadRunning => "img.error.downloadRunning",
+            ImageServiceError::EngineInUse => "img.error.engineInUse",
+            ImageServiceError::ModelLoaded => "img.error.modelLoaded",
         }
     }
 }
@@ -50,6 +59,9 @@ impl std::fmt::Display for ImageServiceError {
         match self {
             ImageServiceError::InvalidPath => write!(f, "Ungültiger Pfad"),
             ImageServiceError::InvalidComfyUrl => write!(f, "Ungültige ComfyUI-URL"),
+            ImageServiceError::DownloadRunning => write!(f, "Es läuft bereits ein Download"),
+            ImageServiceError::EngineInUse => write!(f, "Engine wird gerade verwendet"),
+            ImageServiceError::ModelLoaded => write!(f, "Modell ist geladen"),
         }
     }
 }
@@ -340,6 +352,82 @@ pub fn normalize_url(value: &str) -> Result<String, ImageServiceError> {
         return Err(ImageServiceError::InvalidComfyUrl);
     }
     Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+/* ------------------------------- Guards ------------------------------- */
+
+/// `currentDownloadGuard()`: Prüft, ob ein Download bereits läuft.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 1235-1239.
+/// Gibt `Err(DownloadRunning)` zurück, wenn ein Download aktiv ist.
+pub fn current_download_guard(download: Option<&Value>) -> Result<(), ImageServiceError> {
+    if let Some(entry) = download {
+        let state = entry.get("state").and_then(|v| v.as_str());
+        if state == Some("running") {
+            return Err(ImageServiceError::DownloadRunning);
+        }
+    }
+    Ok(())
+}
+
+/// `removeEngine`-Guard: Prüft, ob die Engine entfernt werden darf.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 1289-1299.
+///
+/// * `engine_id` — die zu entfernende Engine
+/// * `current_engine_id` — die aktuell geladene Engine (falls vorhanden)
+/// * `download` — der aktuelle Download-State (falls vorhanden)
+///
+/// Gibt `Err` zurück, wenn die Engine verwendet wird oder ein Download läuft.
+pub fn remove_engine_guard(
+    engine_id: &str,
+    current_engine_id: Option<&str>,
+    download: Option<&Value>,
+) -> Result<(), ImageServiceError> {
+    // `if (state.engine.engineId === engineId)`
+    if current_engine_id == Some(engine_id) {
+        return Err(ImageServiceError::EngineInUse);
+    }
+    // `if (state.download && state.download.state === 'running' && ...)`
+    if let Some(entry) = download {
+        let state = entry.get("state").and_then(|v| v.as_str());
+        let kind = entry.get("kind").and_then(|v| v.as_str());
+        let download_engine_id = entry.get("engineId").and_then(|v| v.as_str());
+        if state == Some("running") && kind == Some("engine") && download_engine_id == Some(engine_id) {
+            return Err(ImageServiceError::DownloadRunning);
+        }
+    }
+    Ok(())
+}
+
+/// `deleteModel`-Guard: Prüft, ob das Modell gelöscht werden darf.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 1350-1358.
+///
+/// * `model_id` — das zu löschende Modell
+/// * `current_model_id` — das aktuell geladene Modell (falls vorhanden)
+/// * `download` — der aktuelle Download-State (falls vorhanden)
+///
+/// Gibt `Err` zurück, wenn das Modell geladen ist oder ein Download läuft.
+pub fn delete_model_guard(
+    model_id: &str,
+    current_model_id: Option<&str>,
+    download: Option<&Value>,
+) -> Result<(), ImageServiceError> {
+    // `if (state.engine.modelId === modelId)`
+    if current_model_id == Some(model_id) {
+        return Err(ImageServiceError::ModelLoaded);
+    }
+    // `if (state.download && state.download.state === 'running' && ...)`
+    if let Some(entry) = download {
+        let state = entry.get("state").and_then(|v| v.as_str());
+        let kind = entry.get("kind").and_then(|v| v.as_str());
+        let model_id_field = entry.get("modelId").and_then(|v| v.as_str());
+        if state == Some("running") && kind == Some("model") && model_id_field == Some(model_id) {
+            return Err(ImageServiceError::DownloadRunning);
+        }
+    }
+    Ok(())
 }
 
 /* --------------------------- Pure-Helper --------------------------- */
@@ -903,5 +991,62 @@ mod tests {
         assert!(collect_comfy_images(&json!({})).is_empty());
         assert!(collect_comfy_images(&json!({"outputs": {}})).is_empty());
         assert!(collect_comfy_images(&json!({"outputs": {"node": {}}})).is_empty());
+    }
+
+    #[test]
+    fn current_download_guard_blockt_nur_bei_aktivem_download() {
+        // Kein Download → ok
+        assert!(current_download_guard(None).is_ok());
+        // Download vorhanden, aber nicht running → ok
+        assert!(current_download_guard(Some(&json!({"state": "done"}))).is_ok());
+        // Download läuft → Fehler
+        assert_eq!(
+            current_download_guard(Some(&json!({"state": "running"}))),
+            Err(ImageServiceError::DownloadRunning)
+        );
+    }
+
+    #[test]
+    fn remove_engine_guard_blockt_verwendete_engine() {
+        // Engine nicht verwendet → ok
+        assert!(remove_engine_guard("sd-cpp", Some("comfyui"), None).is_ok());
+        // Engine wird verwendet → Fehler
+        assert_eq!(
+            remove_engine_guard("sd-cpp", Some("sd-cpp"), None),
+            Err(ImageServiceError::EngineInUse)
+        );
+    }
+
+    #[test]
+    fn remove_engine_guard_blockt_download_der_engine() {
+        let download = json!({"state": "running", "kind": "engine", "engineId": "sd-cpp"});
+        assert_eq!(
+            remove_engine_guard("sd-cpp", None, Some(&download)),
+            Err(ImageServiceError::DownloadRunning)
+        );
+        // Andere Engine → ok
+        assert!(remove_engine_guard("comfyui", None, Some(&download)).is_ok());
+    }
+
+    #[test]
+    fn delete_model_guard_blockt_geladenes_modell() {
+        // Modell nicht geladen → ok
+        assert!(delete_model_guard("sdxl", Some("flux"), None).is_ok());
+        // Modell geladen → Fehler
+        assert_eq!(
+            delete_model_guard("sdxl", Some("sdxl"), None),
+            Err(ImageServiceError::ModelLoaded)
+        );
+    }
+
+    #[test]
+    fn delete_model_guard_blockt_download_des_modells() {
+        let download = json!({"state": "running", "kind": "model", "modelId": "sdxl"});
+        assert_eq!(
+            delete_model_guard("sdxl", None, Some(&download)),
+            Err(ImageServiceError::DownloadRunning)
+        );
+        // Anderes Modell → ok
+        assert!(delete_model_guard("flux", None, Some(&download)).is_ok());
     }
 }
