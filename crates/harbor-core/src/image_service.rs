@@ -354,6 +354,244 @@ pub fn normalize_url(value: &str) -> Result<String, ImageServiceError> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
+/* ------------------------ State-Transformationen ------------------------ */
+
+/// `engineLogs(entry)`: Liefert die letzten 40 Logzeilen.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 210-212.
+pub fn engine_logs(logs: Option<&Value>) -> Vec<String> {
+    let arr = logs.and_then(|v| v.as_array());
+    match arr {
+        Some(items) => {
+            let start = items.len().saturating_sub(40);
+            items[start..]
+                .iter()
+                .map(js_text)
+                .collect()
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `jobActivity()`: Extrahiert Geschwindigkeit und letzte Logzeile.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 214-229.
+///
+/// * `logs` — das Log-Array aus `state.engine.logs`
+///
+/// Gibt `(speed, last_log)` zurück. `speed` ist die letzte gefundene `it/s`-Rate,
+/// `last_log` die letzte nicht-leere Zeile (max. 400 Zeichen).
+pub fn job_activity(logs: Option<&Value>) -> (Option<f64>, Option<String>) {
+    // `String(state.engine && state.engine.logs || []).split('\n')`
+    let log_text = logs
+        .map(|v| {
+            if let Some(arr) = v.as_array() {
+                arr.iter().map(js_text).collect::<Vec<_>>().join("\n")
+            } else {
+                js_text(v)
+            }
+        })
+        .unwrap_or_default();
+
+    // `.map((line) => String(line || '').replace(/\r/g, ' ').trim()).filter(Boolean)`
+    let lines: Vec<String> = log_text
+        .split('\n')
+        .map(|line| line.replace('\r', " ").trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    // `const lastLog = logs.length ? logs[logs.length - 1].slice(0, 400) : null`
+    let last_log = lines.last().map(|line| line.chars().take(400).collect());
+
+    // Speed-Suche rückwärts
+    let mut speed = None;
+    for line in lines.iter().rev() {
+        // `match(/([\d.,]+)\s*it\/s/)`
+        if let Some(matched) = extract_it_per_second(line) {
+            // `Number(match[1].replace(',', '.'))`
+            let cleaned = matched.replace(',', ".");
+            if let Ok(value) = cleaned.parse::<f64>() {
+                if value.is_finite() && value > 0.0 {
+                    speed = Some(value);
+                    break;
+                }
+            }
+        }
+    }
+
+    (speed, last_log)
+}
+
+/// Hilfsfunktion: extrahiert den Wert vor `it/s` aus einer Zeile.
+fn extract_it_per_second(line: &str) -> Option<String> {
+    // Einfacher Parser für `([\d.,]+)\s*it/s`
+    let mut result = String::new();
+    let mut in_number = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+            result.push(ch);
+            in_number = true;
+            i += 1;
+        } else if in_number {
+            // Prüfe auf `it/s` nach optionalem Whitespace
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j + 4 <= chars.len() && &chars[j..j + 4] == &['i', 't', '/', 's'] {
+                return Some(result);
+            }
+            result.clear();
+            in_number = false;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    None
+}
+
+/// `publicJob(job)`: Transformiert einen Job für die API-Ausgabe.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 231-255.
+///
+/// * `job` — das Job-Objekt (oder `None` für `null`)
+/// * `activity` — das Ergebnis von `job_activity()`
+///
+/// Gibt `None` zurück, wenn `job` `null` ist.
+pub fn public_job(job: Option<&Value>, activity: (Option<f64>, Option<String>)) -> Option<Value> {
+    let job = job?;
+    let (speed, last_log) = activity;
+
+    let mut out = Map::new();
+    out.insert("id".into(), job.get("id").cloned().unwrap_or(Value::Null));
+    out.insert("state".into(), job.get("state").cloned().unwrap_or(Value::Null));
+    out.insert("phase".into(), job.get("phase").cloned().unwrap_or(Value::Null));
+
+    // `Math.round(job.percent || 0)`
+    let percent = job.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    out.insert("percent".into(), Value::from(percent.round()));
+
+    // `job.step || null` — 0 wird zu null
+    out.insert("step".into(), js_or_null(job.get("step")));
+    out.insert("total".into(), js_or_null(job.get("total")));
+    out.insert("index".into(), js_or_null(job.get("index")));
+    out.insert("count".into(), js_or_null(job.get("count")));
+
+    out.insert("startedAt".into(), job.get("startedAt").cloned().unwrap_or(Value::Null));
+    out.insert("finishedAt".into(), js_or_null(job.get("finishedAt")));
+    out.insert("error".into(), js_or_null(job.get("error")));
+    out.insert("modelId".into(), job.get("modelId").cloned().unwrap_or(Value::Null));
+    out.insert("engineId".into(), job.get("engineId").cloned().unwrap_or(Value::Null));
+
+    out.insert("speed".into(), speed.map(Value::from).unwrap_or(Value::Null));
+    out.insert("lastLog".into(), last_log.map(Value::String).unwrap_or(Value::Null));
+
+    // `String(job.prompt || '').slice(0, 500)`
+    let prompt = job.get("prompt").filter(|v| js_truthy(v)).map(js_text).unwrap_or_default();
+    out.insert("prompt".into(), Value::String(prompt.chars().take(500).collect()));
+
+    // `files: (job.files || []).map(...)`
+    let files = job
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|file| {
+                    let mut f = Map::new();
+                    f.insert("id".into(), file.get("id").cloned().unwrap_or(Value::Null));
+                    f.insert("file".into(), file.get("file").cloned().unwrap_or(Value::Null));
+                    f.insert("width".into(), file.get("width").cloned().unwrap_or(Value::Null));
+                    f.insert("height".into(), file.get("height").cloned().unwrap_or(Value::Null));
+                    f.insert("seed".into(), file.get("seed").cloned().unwrap_or(Value::Null));
+                    Value::Object(f)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.insert("files".into(), Value::Array(files));
+
+    Some(Value::Object(out))
+}
+
+/// `publicDownload(entry)`: Transformiert einen Download-Eintrag für die API.
+///
+/// Portiert die Logik aus `electron/image-service.js` Z. 257-276.
+///
+/// * `entry` — der Download-Eintrag (oder `None` für `null`)
+///
+/// Gibt `None` zurück, wenn `entry` `null` ist.
+pub fn public_download(entry: Option<&Value>) -> Option<Value> {
+    let entry = entry?;
+
+    let mut out = Map::new();
+    out.insert("kind".into(), entry.get("kind").cloned().unwrap_or(Value::Null));
+    out.insert("engineId".into(), js_or_null(entry.get("engineId")));
+    out.insert("modelId".into(), js_or_null(entry.get("modelId")));
+    out.insert("file".into(), js_or_null(entry.get("file")));
+    out.insert("phase".into(), js_or_null(entry.get("phase")));
+
+    // `entry.received || 0`
+    let received = entry.get("received").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    out.insert("received".into(), Value::from(received));
+
+    out.insert("total".into(), js_or_null(entry.get("total")));
+
+    // `entry.doneBytes != null ? entry.doneBytes : (entry.received || 0)`
+    let done_bytes = entry
+        .get("doneBytes")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| Value::from(received));
+    out.insert("doneBytes".into(), done_bytes);
+
+    // `entry.totalBytes != null ? entry.totalBytes : (entry.total || null)`
+    let total_bytes = entry
+        .get("totalBytes")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| js_or_null(entry.get("total")));
+    out.insert("totalBytes".into(), total_bytes);
+
+    // `Math.round(entry.percent || 0)`
+    let percent = entry.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    out.insert("percent".into(), Value::from(percent.round()));
+
+    // `entry.filesDone || 0`
+    let files_done = entry.get("filesDone").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    out.insert("filesDone".into(), Value::from(files_done));
+
+    // `entry.filesTotal || 0`
+    let files_total = entry.get("filesTotal").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    out.insert("filesTotal".into(), Value::from(files_total));
+
+    // `entry.state || 'running'`
+    let state = entry
+        .get("state")
+        .filter(|v| js_truthy(v))
+        .map(js_text)
+        .unwrap_or_else(|| "running".to_string());
+    out.insert("state".into(), Value::String(state));
+
+    out.insert("error".into(), js_or_null(entry.get("error")));
+    out.insert("startedAt".into(), js_or_null(entry.get("startedAt")));
+
+    Some(Value::Object(out))
+}
+
+/// Hilfsfunktion: `wert || null` — gibt `null` zurück, wenn der Wert falsy ist.
+fn js_or_null(value: Option<&Value>) -> Value {
+    match value {
+        Some(v) if js_truthy(v) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
 /* ------------------------------- Guards ------------------------------- */
 
 /// `currentDownloadGuard()`: Prüft, ob ein Download bereits läuft.
@@ -1048,5 +1286,121 @@ mod tests {
         );
         // Anderes Modell → ok
         assert!(delete_model_guard("flux", None, Some(&download)).is_ok());
+    }
+
+    #[test]
+    fn engine_logs_liefert_nur_die_letzten_40() {
+        let logs: Vec<Value> = (0..50).map(|i| json!(format!("Zeile {}", i))).collect();
+        let result = engine_logs(Some(&Value::Array(logs)));
+        assert_eq!(result.len(), 40);
+        assert_eq!(result[0], "Zeile 10");
+        assert_eq!(result[39], "Zeile 49");
+    }
+
+    #[test]
+    fn engine_logs_gibt_leere_liste_für_null_zurück() {
+        assert!(engine_logs(None).is_empty());
+        assert!(engine_logs(Some(&json!("kein array"))).is_empty());
+    }
+
+    #[test]
+    fn job_activity_extrahiert_speed_und_last_log() {
+        let logs = json!([
+            "Lade Modell...",
+            "12.5 it/s",
+            "Weiter...",
+            "8.3 it/s"
+        ]);
+        let (speed, last_log) = job_activity(Some(&logs));
+        assert_eq!(speed, Some(8.3));
+        assert_eq!(last_log, Some("8.3 it/s".to_string()));
+    }
+
+    #[test]
+    fn job_activity_findet_keinen_speed_ohne_it_per_sek() {
+        let logs = json!(["Lade...", "Fertig"]);
+        let (speed, last_log) = job_activity(Some(&logs));
+        assert_eq!(speed, None);
+        assert_eq!(last_log, Some("Fertig".to_string()));
+    }
+
+    #[test]
+    fn job_activity_cappt_last_log_auf_400_zeichen() {
+        let long_line = "x".repeat(500);
+        let logs = json!([long_line]);
+        let (_, last_log) = job_activity(Some(&logs));
+        assert_eq!(last_log.unwrap().len(), 400);
+    }
+
+    #[test]
+    fn public_job_transformiert_datenbank_oder_null() {
+        assert!(public_job(None, (None, None)).is_none());
+
+        let job = json!({
+            "id": "job-123",
+            "state": "running",
+            "phase": "sampling",
+            "percent": 45.7,
+            "step": 10,
+            "total": 20,
+            "index": 1,
+            "count": 2,
+            "startedAt": 1234567890,
+            "finishedAt": null,
+            "error": null,
+            "modelId": "sdxl",
+            "engineId": "sd-cpp",
+            "prompt": "ein Hund",
+            "files": [
+                {"id": "f1", "file": "out.png", "width": 512, "height": 512, "seed": 42}
+            ]
+        });
+        let result = public_job(Some(&job), (Some(12.5), Some("12.5 it/s".to_string()))).unwrap();
+        assert_eq!(result["id"], json!("job-123"));
+        assert_eq!(result["percent"], json!(46.0));
+        assert_eq!(result["speed"], json!(12.5));
+        assert_eq!(result["lastLog"], json!("12.5 it/s"));
+        assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn public_download_transformiert_eintrag_oder_null() {
+        assert!(public_download(None).is_none());
+
+        let entry = json!({
+            "kind": "model",
+            "modelId": "sdxl",
+            "file": "sdxl.bin",
+            "phase": "download",
+            "received": 1024,
+            "total": 2048,
+            "percent": 50.0,
+            "filesDone": 0,
+            "filesTotal": 1,
+            "state": "running",
+            "error": null,
+            "startedAt": 1234567890
+        });
+        let result = public_download(Some(&entry)).unwrap();
+        assert_eq!(result["kind"], json!("model"));
+        assert_eq!(result["received"], json!(1024.0));
+        assert_eq!(result["doneBytes"], json!(1024.0));
+        assert_eq!(result["totalBytes"], json!(2048));
+        assert_eq!(result["percent"], json!(50.0));
+        assert_eq!(result["state"], json!("running"));
+    }
+
+    #[test]
+    fn public_download_überschreibt_doneBytes_nicht_wenn_gesetzt() {
+        let entry = json!({
+            "kind": "model",
+            "received": 1024,
+            "doneBytes": 512,
+            "total": 2048,
+            "totalBytes": 1024
+        });
+        let result = public_download(Some(&entry)).unwrap();
+        assert_eq!(result["doneBytes"], json!(512));
+        assert_eq!(result["totalBytes"], json!(1024));
     }
 }
