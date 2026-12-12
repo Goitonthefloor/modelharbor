@@ -37,6 +37,7 @@ pub mod paths;
 pub mod presets;
 pub mod runtime;
 pub mod server_config;
+pub mod sse;
 pub mod updater;
 pub mod window_guard;
 
