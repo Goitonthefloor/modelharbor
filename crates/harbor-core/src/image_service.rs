@@ -478,7 +478,7 @@ pub fn public_job(job: Option<&Value>, activity: (Option<f64>, Option<String>)) 
 
     // `Math.round(job.percent || 0)`
     let percent = job.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    out.insert("percent".into(), Value::from(percent.round()));
+    out.insert("percent".into(), js_number(percent.round()));
 
     // `job.step || null` — 0 wird zu null
     out.insert("step".into(), js_or_null(job.get("step")));
@@ -603,7 +603,7 @@ pub fn public_download(entry: Option<&Value>) -> Option<Value> {
 
     // `Math.round(entry.percent || 0)`
     let percent = entry.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    out.insert("percent".into(), Value::from(percent.round()));
+    out.insert("percent".into(), js_number(percent.round()));
 
     // `entry.filesDone || 0`
     let files_done = entry
@@ -631,6 +631,16 @@ pub fn public_download(entry: Option<&Value>) -> Option<Value> {
     out.insert("startedAt".into(), js_or_null(entry.get("startedAt")));
 
     Some(Value::Object(out))
+}
+
+/// Zahl so ablegen, wie `JSON.stringify` sie schreibt: ganzzahlige Werte ohne
+/// `.0` (`46`), alles andere als Fließkommazahl.
+fn js_number(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.007e15 {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
 }
 
 /// Hilfsfunktion: `wert || null` — gibt `null` zurück, wenn der Wert falsy ist.
@@ -741,6 +751,14 @@ pub fn normalize_comfy_params(raw: &Value) -> Value {
     let width = snap_size(src.get("width").and_then(|v| v.as_f64()), 1024.0);
     let height = snap_size(src.get("height").and_then(|v| v.as_f64()), 1024.0);
 
+    // `const seedRaw = Number(src.seed); const seed = Number.isInteger(seedRaw) && seedRaw >= 0 ? seedRaw : -1`
+    // Wie in `image_logic::normalize_params`: nur echte JSON-Zahlen zählen (die
+    // `Number()`-Koerzierung von Strings/`null` bildet der Port nicht nach).
+    let seed = match src.get("seed").and_then(|v| v.as_f64()) {
+        Some(value) if value.is_finite() && value.fract() == 0.0 && value >= 0.0 => value as i64,
+        _ => -1,
+    };
+
     let batch = clamp_number(src.get("batch").and_then(|v| v.as_f64()), 1.0, 4.0, 1.0).round();
 
     let sampler = {
@@ -774,6 +792,7 @@ pub fn normalize_comfy_params(raw: &Value) -> Value {
     out.insert("cfg".into(), Value::from(cfg));
     out.insert("width".into(), Value::from(width));
     out.insert("height".into(), Value::from(height));
+    out.insert("seed".into(), Value::from(seed));
     out.insert("batch".into(), Value::from(batch));
     out.insert("sampler".into(), Value::String(sampler));
     out.insert("scheduler".into(), Value::String(scheduler));
@@ -1174,6 +1193,28 @@ mod tests {
     }
 
     #[test]
+    fn normalize_comfy_params_übernimmt_nur_ganze_nichtnegative_seeds() {
+        // `Number.isInteger(seedRaw) && seedRaw >= 0` — alles andere wird -1.
+        assert_eq!(
+            normalize_comfy_params(&json!({ "seed": 42 }))["seed"],
+            json!(42)
+        );
+        assert_eq!(
+            normalize_comfy_params(&json!({ "seed": 0 }))["seed"],
+            json!(0)
+        );
+        assert_eq!(
+            normalize_comfy_params(&json!({ "seed": -3 }))["seed"],
+            json!(-1)
+        );
+        assert_eq!(
+            normalize_comfy_params(&json!({ "seed": 1.5 }))["seed"],
+            json!(-1)
+        );
+        assert_eq!(normalize_comfy_params(&json!({}))["seed"], json!(-1));
+    }
+
+    #[test]
     fn to_budget_rundet_positive_zahlen() {
         assert_eq!(to_budget(&json!(3.7)), Some(4));
         assert_eq!(to_budget(&json!(0.5)), Some(1));
@@ -1387,7 +1428,7 @@ mod tests {
         });
         let result = public_job(Some(&job), (Some(12.5), Some("12.5 it/s".to_string()))).unwrap();
         assert_eq!(result["id"], json!("job-123"));
-        assert_eq!(result["percent"], json!(46.0));
+        assert_eq!(result["percent"], json!(46));
         assert_eq!(result["speed"], json!(12.5));
         assert_eq!(result["lastLog"], json!("12.5 it/s"));
         assert_eq!(result["files"].as_array().unwrap().len(), 1);
@@ -1416,7 +1457,7 @@ mod tests {
         assert_eq!(result["received"], json!(1024.0));
         assert_eq!(result["doneBytes"], json!(1024.0));
         assert_eq!(result["totalBytes"], json!(2048));
-        assert_eq!(result["percent"], json!(50.0));
+        assert_eq!(result["percent"], json!(50));
         assert_eq!(result["state"], json!("running"));
     }
 

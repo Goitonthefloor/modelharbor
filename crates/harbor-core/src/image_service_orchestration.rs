@@ -1,17 +1,20 @@
 //! Bild-Service-Orchestrierung — Port der zustandsbehafteten Abläufe aus
 //! `electron/image-service.js`: `status()`, `catalog()`, `loadModel()`,
-//! `unload()`, `ensureDirs()` und `saveImageSettings()`.
+//! `unload()`, `generate()`, `jobStatus()`, `cancelJob()`, `stop()`,
+//! `ensureDirs()` und `saveImageSettings()`.
 //!
-//! Der Zustand, den das JS in der Closure hält (`state`, `comfyCache`), wird
-//! hier explizit als [`ImageServiceState`] hereingereicht und — wie im Original
-//! — von [`catalog`] und [`unload`] fortgeschrieben.
+//! Der Zustand, den das JS in der Closure hält (`state`, `jobs`, `comfyCache`),
+//! wird hier explizit als [`ImageServiceState`] hereingereicht und — wie im
+//! Original — von [`catalog`], [`load_model`], [`generate`], [`cancel_job`] und
+//! [`stop`] fortgeschrieben.
 //!
 //! Was hier bewusst **nicht** passiert:
 //!
 //! * **Kein Engine-Spawn und kein Prozess-Management** (`startSd`,
-//!   `startComfyLocal`, `stopEngine`). [`load_model`] liefert den *Plan* —
-//!   den neuen Engine-Zustand plus Einstellungs-Patch —, den die Laufzeit
-//!   anwendet und für den sie den Prozess startet.
+//!   `startComfyLocal`, `runJob`, `stopEngine`). [`load_model`] und [`generate`]
+//!   liefern den *Plan* — den
+//!   neuen Zustand plus Einstellungs-Patch beziehungsweise Job —, den die
+//!   Laufzeit anwendet und für den sie den Prozess startet.
 //! * **Kein HTTP** (`comfyProbe`/`refreshComfy`/`httpJson`). Der ComfyUI-Stand
 //!   kommt als [`ComfyState`] herein; [`catalog`] schreibt ihn nur in den
 //!   Zustand zurück, wie das JS nach `comfyProbe` tut.
@@ -22,10 +25,16 @@
 //! das `stat` der Modellordner (`loadModel`) und die Installiert-Prüfung
 //! (`isModelInstalled`) — genau wie im Original.
 //!
-//! Abweichung, die aus dem fehlenden Spawn folgt: die Vorbedingungen von
-//! `startSd` (Engine-Manifest, installiertes Modell, Fit) prüft [`load_model`]
-//! **synchron**. Im JS liefen sie asynchron und landeten im Fehlerzustand der
-//! Engine; hier bekommt der Aufrufer denselben i18n-Schlüssel als `Err`.
+//! Abweichungen, die aus dem fehlenden Spawn folgen:
+//!
+//! * Die Vorbedingungen von `startSd` (Engine-Manifest, installiertes Modell,
+//!   Fit) prüft [`load_model`] **synchron**. Im JS liefen sie asynchron und
+//!   landeten im Fehlerzustand der Engine; hier bekommt der Aufrufer denselben
+//!   i18n-Schlüssel als `Err`.
+//! * `runJob()` prüft die Engine-ID erst, nachdem der Job angelegt ist, und
+//!   schreibt den Fehler in den Job. Hier entscheidet [`generate`] den Runner
+//!   vorher und liefert `Err(GenerateError::UnknownEngine)` — es entsteht kein
+//!   Job, den niemand ausführen kann.
 
 use std::io;
 use std::path::Path;
@@ -36,8 +45,8 @@ use serde_json::{Map, Value};
 use crate::image_download::{self, GalleryItem};
 use crate::image_logic::{self, HwInfo, RecommendOptions};
 use crate::image_service::{
-    engine_logs, image_settings, job_activity, merge_image_settings, public_download, public_job,
-    ImagePaths, ImageServiceError, ImageSettings,
+    engine_logs, image_settings, job_activity, merge_image_settings, normalize_comfy_params,
+    public_download, public_job, to_budget, ImagePaths, ImageServiceError, ImageSettings,
 };
 
 /// Engine-ID von ComfyUI. Sie wird nie lokal gestartet, nur geprobt.
@@ -122,6 +131,12 @@ pub struct ImageServiceState {
     pub free_disk_gb: Option<f64>,
     /// `state.galleryVersion` — im JS startet sie mit `'0'`.
     pub gallery_version: String,
+    /// `jobs` — die Job-Historie in Einfügereihenfolge. Wie im JS bleiben nur
+    /// [`MAX_JOBS`] Einträge; `job` zeigt zusätzlich auf den zuletzt angelegten.
+    pub jobs: Vec<Value>,
+    /// `state.startedComfy` — der von der App gestartete ComfyUI-Prozess.
+    /// Im Port hält das Feld nur den Griff der Laufzeit (im JS ein `ChildProcess`).
+    pub started_comfy: Option<Value>,
 }
 
 impl Default for ImageServiceState {
@@ -133,6 +148,52 @@ impl Default for ImageServiceState {
             comfy: ComfyState::default(),
             free_disk_gb: None,
             gallery_version: "0".to_string(),
+            jobs: Vec::new(),
+            started_comfy: None,
+        }
+    }
+}
+
+impl ImageServiceState {
+    /// `jobs.get(id)` — der gespeicherte Job mit dieser ID.
+    pub fn job_by_id(&self, job_id: &str) -> Option<&Value> {
+        self.jobs
+            .iter()
+            .find(|job| job.get("id").and_then(Value::as_str) == Some(job_id))
+    }
+
+    /// `jobs.set(job.id, job)` plus `state.job = job` und der Kürzung auf
+    /// [`MAX_JOBS`] (ältester Eintrag zuerst).
+    fn store_job(&mut self, job: Value) {
+        self.jobs.push(job.clone());
+        while self.jobs.len() > MAX_JOBS {
+            self.jobs.remove(0);
+        }
+        self.job = Some(job);
+    }
+
+    /// Ersetzt einen gespeicherten Job anhand seiner ID und zieht `job` mit,
+    /// wenn dort derselbe Job liegt. Der Runner-Slice schreibt damit Fortschritt
+    /// zurück, ohne dass Historie und aktueller Job auseinanderlaufen.
+    pub fn update_job(&mut self, job: Value) {
+        let Some(id) = job.get("id").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        match self
+            .jobs
+            .iter_mut()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            Some(entry) => *entry = job.clone(),
+            None => self.jobs.push(job.clone()),
+        }
+        if self
+            .job
+            .as_ref()
+            .and_then(|current| current.get("id").and_then(Value::as_str))
+            == Some(id.as_str())
+        {
+            self.job = Some(job);
         }
     }
 }
@@ -826,6 +887,497 @@ pub fn save_image_settings(
     Ok(resolved)
 }
 
+/* -------------------------------- Jobs --------------------------------- */
+
+/// Maximale Zahl gehaltener Jobs (`MAX_JOBS` im Original); der älteste fällt raus.
+pub const MAX_JOBS: usize = 12;
+
+/// Längengrenze des Prompts (`prompt.length > 4000`). Gezählt wird in
+/// UTF-16-Codeeinheiten, weil `String#length` im Original so zählt.
+pub const MAX_PROMPT_LENGTH: usize = 4000;
+
+/// Ziel-Runner eines Jobs — die Verzweigung aus `runJob()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerateTarget {
+    /// `sd-cpp` — HTTP gegen den lokal gestarteten stable-diffusion.cpp-Server.
+    Sd,
+    /// `ncnn-h3` — ein eigener Prozess pro Bild.
+    Ncnn,
+    /// `tela` — In-Process-Backend ohne Server.
+    Tela,
+    /// `comfyui` — HTTP gegen ComfyUI.
+    Comfy,
+}
+
+impl GenerateTarget {
+    /// `runJob`-Dispatch: Engine-ID → Runner. `None` entspricht dem
+    /// `else throw new Error('Unbekannte Engine: …')` im Original.
+    pub fn from_engine_id(engine_id: &str) -> Option<Self> {
+        match engine_id {
+            SD_ENGINE => Some(GenerateTarget::Sd),
+            NCNN_ENGINE => Some(GenerateTarget::Ncnn),
+            TELA_ENGINE => Some(GenerateTarget::Tela),
+            COMFY_ENGINE => Some(GenerateTarget::Comfy),
+            _ => None,
+        }
+    }
+}
+
+/// Fehler von [`generate`]. `code()` liefert den i18n-Schlüssel; die
+/// Interpolationswerte transportieren die Varianten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerateError {
+    /// Es läuft bereits ein Job (`img.error.busy`).
+    Busy,
+    /// Kein Modell geladen (`img.error.notReady`).
+    NotReady,
+    /// Leerer Prompt (`img.error.promptEmpty`).
+    PromptEmpty,
+    /// Prompt länger als [`MAX_PROMPT_LENGTH`] (`img.error.promptLong`).
+    PromptLong,
+    /// Modell nicht im Katalog (`img.error.modelUnknown`).
+    UnknownModel { id: String },
+    /// Engine-ID ohne Runner (`img.error.engineUnknown`).
+    UnknownEngine { id: String },
+}
+
+impl GenerateError {
+    /// i18n-Schlüssel für die Oberfläche.
+    pub fn code(&self) -> &'static str {
+        match self {
+            GenerateError::Busy => "img.error.busy",
+            GenerateError::NotReady => "img.error.notReady",
+            GenerateError::PromptEmpty => "img.error.promptEmpty",
+            GenerateError::PromptLong => "img.error.promptLong",
+            GenerateError::UnknownModel { .. } => "img.error.modelUnknown",
+            GenerateError::UnknownEngine { .. } => "img.error.engineUnknown",
+        }
+    }
+}
+
+impl std::fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GenerateError::Busy => write!(f, "Es läuft bereits ein Bild-Job"),
+            GenerateError::NotReady => write!(f, "Kein Bildmodell geladen"),
+            GenerateError::PromptEmpty => write!(f, "Der Prompt ist leer"),
+            GenerateError::PromptLong => {
+                write!(f, "Der Prompt ist länger als {MAX_PROMPT_LENGTH} Zeichen")
+            }
+            GenerateError::UnknownModel { id } => write!(f, "Unbekanntes Bildmodell: {id}"),
+            GenerateError::UnknownEngine { id } => write!(f, "Unbekannte Engine: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for GenerateError {}
+
+/// Fehler von [`cancel_job`]: es gibt keinen Job mit dieser ID
+/// (`img.error.jobGone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelJobError {
+    /// Kein Job mit dieser ID (`img.error.jobGone`).
+    Gone,
+}
+
+impl CancelJobError {
+    /// i18n-Schlüssel für die Oberfläche.
+    pub fn code(&self) -> &'static str {
+        match self {
+            CancelJobError::Gone => "img.error.jobGone",
+        }
+    }
+}
+
+impl std::fmt::Display for CancelJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CancelJobError::Gone => write!(f, "Der Auftrag existiert nicht mehr"),
+        }
+    }
+}
+
+impl std::error::Error for CancelJobError {}
+
+/// Die Vorgaben, die `generate` im JS selbst beschafft oder erzeugt.
+///
+/// Uhr, Zufallstoken und Ersatz-Seed gibt der Aufrufer vor — nur so bleibt der
+/// Port ohne `Date.now()`/`crypto.randomInt()` testbar.
+pub struct GenerateContext<'a> {
+    /// Der Payload aus `images:generate` (`{prompt, params, negative_prompt}`).
+    pub payload: &'a Value,
+    /// Ergebnis von `imageSettings()`.
+    pub settings: &'a ImageSettings,
+    /// `Date.now()` in Millisekunden.
+    pub now_ms: f64,
+    /// Zufallstoken der Job-ID (`crypto.randomBytes(3).toString('hex')`,
+    /// also sechs Hexzeichen).
+    pub token: &'a str,
+    /// Ersatz-Seed, wenn die Parameter keinen setzen
+    /// (`crypto.randomInt(1, 2147483646)` im Original).
+    pub random_seed: i64,
+}
+
+/// Ergebnis von [`generate`]: der angelegte Job, seine ID und der Runner, den
+/// der Aufrufer startet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateOutcome {
+    pub job_id: String,
+    /// Der Runner, der den Job ausführt ([`GenerateTarget`]).
+    pub target: GenerateTarget,
+    /// Der vollständige Job-Eintrag, wie er in `jobs` liegt.
+    pub job: Value,
+}
+
+impl GenerateOutcome {
+    /// Die Antwort des IPC-Handlers (`{jobId}`).
+    pub fn result(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("jobId".into(), Value::String(self.job_id.clone()));
+        Value::Object(out)
+    }
+}
+
+/// `Number.prototype.toString(36)` für nichtnegative Ganzzahlen — die
+/// `Date.now().toString(36)`-Hälfte der Job-ID.
+fn base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        digits.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    digits.reverse();
+    String::from_utf8(digits).unwrap_or_else(|_| "0".to_string())
+}
+
+/// Zahlen so ablegen, wie `JSON.stringify` sie schreibt: ganze Werte ohne
+/// `.0` (`8`), alles andere als Fließkommazahl.
+fn number_value(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.007e15 {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
+}
+
+/// `String(wert)` für die skalaren Werte, die hier vorkommen (Prompt,
+/// `roughMode`, `gpuId`). Objekte und Arrays liefert das Original als
+/// `[object Object]`/`1,2` — das bildet der Port nicht nach.
+fn js_string_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(_) | Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// `{...cfg.params, ...raw}` plus `negative_prompt`-Überschreibung.
+fn merge_generate_params(settings: &ImageSettings, payload: &Value) -> Map<String, Value> {
+    let mut merged = settings.params.clone();
+    if let Some(raw) = payload.get("params").and_then(Value::as_object) {
+        for (key, value) in raw {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    // `if (payload.negative_prompt != null) merged.negative = payload.negative_prompt`
+    if let Some(negative) = payload
+        .get("negative_prompt")
+        .filter(|value| !value.is_null())
+    {
+        merged.insert("negative".into(), negative.clone());
+    }
+    merged
+}
+
+/// `toBudget(value)` in JSON-Form: positive Ganzzahl oder `null`.
+fn budget_value(value: Option<&Value>) -> Value {
+    value
+        .and_then(to_budget)
+        .map(Value::from)
+        .unwrap_or(Value::Null)
+}
+
+/// Wandelt ganzzahlige Fließkommazahlen einer flachen Map in ganze Zahlen.
+///
+/// `normalizeComfyParams` rechnet mit `Math.round`, deshalb schreibt
+/// `JSON.stringify` dort `20` und nicht `20.0` — die Job-Parameter sollen im
+/// JSON identisch aussehen.
+fn integral_numbers(value: &Value) -> Value {
+    let Some(map) = value.as_object() else {
+        return value.clone();
+    };
+    Value::Object(
+        map.iter()
+            .map(|(key, entry)| {
+                let converted = match entry {
+                    Value::Number(number) => match number.as_f64() {
+                        Some(float) => number_value(float),
+                        None => entry.clone(),
+                    },
+                    _ => entry.clone(),
+                };
+                (key.clone(), converted)
+            })
+            .collect(),
+    )
+}
+
+/// `raw.x == null ? null : String(raw.x)`.
+fn optional_text(value: Option<&Value>) -> Value {
+    match value {
+        Some(inner) if !inner.is_null() => Value::String(js_string_value(inner)),
+        _ => Value::Null,
+    }
+}
+
+/// [`image_logic::ImageParams`] in der Feldreihenfolge und Zahlenform, die
+/// `normalizeParams()` im JS liefert.
+fn params_to_map(params: &image_logic::ImageParams) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("steps".into(), number_value(params.steps));
+    map.insert("cfg".into(), number_value(params.cfg));
+    map.insert("sampler".into(), Value::String(params.sampler.clone()));
+    map.insert("scheduler".into(), Value::String(params.scheduler.clone()));
+    map.insert("width".into(), number_value(params.width));
+    map.insert("height".into(), number_value(params.height));
+    map.insert("seed".into(), Value::from(params.seed));
+    map.insert("batch".into(), number_value(params.batch));
+    map.insert("negative".into(), Value::String(params.negative.clone()));
+    if let Some(frames) = params.frames {
+        map.insert("frames".into(), number_value(frames));
+    }
+    if let Some(audio) = &params.audio {
+        map.insert("audio".into(), Value::String(audio.clone()));
+    }
+    map
+}
+
+/// `generate(payload)`: Guards, Parameter, Job-Eintrag — **ohne** Prozessstart
+/// und ohne HTTP.
+///
+/// Der Aufrufer wendet das Ergebnis an (`state.jobs`/`state.job`) und startet
+/// für [`GenerateOutcome::target`] den passenden Runner. Genau diesen Schritt
+/// macht das JS am Ende von `generate` selbst (`runJob(job)`).
+pub fn generate(
+    state: &mut ImageServiceState,
+    ctx: &GenerateContext<'_>,
+) -> Result<GenerateOutcome, GenerateError> {
+    // `if (state.job && state.job.state === 'running')`
+    if state
+        .job
+        .as_ref()
+        .and_then(|job| job.get("state").and_then(Value::as_str))
+        == Some("running")
+    {
+        return Err(GenerateError::Busy);
+    }
+
+    // `if (engineState.state !== 'running' || !engineState.modelId)`
+    let engine = state.engine.clone();
+    let Some(model_id) = engine.model_id.clone().filter(|id| !id.is_empty()) else {
+        return Err(GenerateError::NotReady);
+    };
+    if engine.state != EngineRunState::Running {
+        return Err(GenerateError::NotReady);
+    }
+    let engine_id = engine.engine_id.clone().unwrap_or_default();
+
+    // `String(payload.prompt || '').trim()`
+    let prompt = ctx
+        .payload
+        .get("prompt")
+        .filter(|value| crate::image_service::js_truthy(value))
+        .map(js_string_value)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return Err(GenerateError::PromptEmpty);
+    }
+    if prompt.encode_utf16().count() > MAX_PROMPT_LENGTH {
+        return Err(GenerateError::PromptLong);
+    }
+
+    // `runJob`-Dispatch — im Original erst nach dem Anlegen des Jobs; hier
+    // vorher, weil der Aufrufer den Runner selbst startet (siehe Modul-Doku).
+    let target =
+        GenerateTarget::from_engine_id(&engine_id).ok_or_else(|| GenerateError::UnknownEngine {
+            id: engine_id.clone(),
+        })?;
+
+    let merged = merge_generate_params(ctx.settings, ctx.payload);
+    let params = if engine_id == COMFY_ENGINE {
+        // ComfyUI bekommt seine eigene Parameterform, ohne Modell-Lookup.
+        let mut params = integral_numbers(&normalize_comfy_params(&Value::Object(merged)));
+        let seed = params.get("seed").and_then(Value::as_i64).unwrap_or(-1);
+        if seed < 0 {
+            params["seed"] = Value::from(ctx.random_seed);
+        }
+        params
+    } else {
+        let normalized = image_logic::normalize_params(&model_id, &merged).map_err(|_| {
+            GenerateError::UnknownModel {
+                id: model_id.clone(),
+            }
+        })?;
+        let mut map = params_to_map(&normalized);
+        if normalized.seed == -1 {
+            map.insert("seed".into(), Value::from(ctx.random_seed));
+        }
+        // ncnn-h3 bekommt Budgets und Gerätewahl aus dem ROHEN Payload
+        // (`raw.ramBudget`), nicht aus den gemergten Einstellungen.
+        if engine_id == NCNN_ENGINE {
+            let raw = ctx.payload.get("params").and_then(Value::as_object);
+            map.insert(
+                "ramBudget".into(),
+                budget_value(raw.and_then(|value| value.get("ramBudget"))),
+            );
+            map.insert(
+                "vramBudget".into(),
+                budget_value(raw.and_then(|value| value.get("vramBudget"))),
+            );
+            map.insert(
+                "roughMode".into(),
+                optional_text(raw.and_then(|value| value.get("roughMode"))),
+            );
+            map.insert(
+                "gpuId".into(),
+                optional_text(raw.and_then(|value| value.get("gpuId"))),
+            );
+        }
+        Value::Object(map)
+    };
+
+    // `count: params.batch || 1`
+    let count = params
+        .get("batch")
+        .and_then(Value::as_f64)
+        .filter(|batch| *batch != 0.0)
+        .map(number_value)
+        .unwrap_or_else(|| Value::from(1));
+
+    let job_id = format!("img-{}-{}", base36(ctx.now_ms as u64), ctx.token);
+    let mut job = Map::new();
+    job.insert("id".into(), Value::String(job_id.clone()));
+    job.insert("state".into(), Value::String("running".into()));
+    job.insert("phase".into(), Value::String("queued".into()));
+    job.insert("percent".into(), Value::from(0));
+    job.insert("step".into(), Value::Null);
+    job.insert("total".into(), Value::Null);
+    job.insert("index".into(), Value::Null);
+    job.insert("count".into(), count);
+    job.insert("engineId".into(), Value::String(engine_id));
+    job.insert("modelId".into(), Value::String(model_id));
+    job.insert(
+        "modelName".into(),
+        engine
+            .model_name
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    job.insert("prompt".into(), Value::String(prompt));
+    job.insert("params".into(), params);
+    job.insert("files".into(), Value::Array(Vec::new()));
+    job.insert("error".into(), Value::Null);
+    job.insert("cancelRequested".into(), Value::Bool(false));
+    job.insert("child".into(), Value::Null);
+    job.insert("abort".into(), Value::Null);
+    job.insert("startedAt".into(), number_value(ctx.now_ms));
+    job.insert("finishedAt".into(), Value::Null);
+
+    let job = Value::Object(job);
+    state.store_job(job.clone());
+    Ok(GenerateOutcome {
+        job_id,
+        target,
+        job,
+    })
+}
+
+/// `jobStatus(jobId)`: die [`public_job`]-Projektion des gespeicherten Jobs,
+/// `None` für unbekannte IDs (das Original liefert dort `null`, keinen Fehler).
+///
+/// Geschwindigkeit und letzte Zeile kommen wie im Original aus den Engine-Logs.
+pub fn job_status(state: &ImageServiceState, job_id: &str) -> Option<Value> {
+    let job = state.job_by_id(job_id)?;
+    let activity = job_activity(Some(&logs_value(&state.engine.logs)));
+    public_job(Some(job), activity)
+}
+
+/// Ergebnis von [`cancel_job`] — die Antwort des IPC-Handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelOutcome {
+    /// `false`, wenn der Job schon beendet war.
+    pub cancelled: bool,
+    /// Der Zustand des Jobs, wenn er nicht mehr lief (`undefined` ⇒ fehlt im
+    /// JSON, wie im Original).
+    pub state: Option<String>,
+}
+
+impl CancelOutcome {
+    /// `{cancelled: true}` beziehungsweise `{cancelled: false, state}`.
+    pub fn result(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("cancelled".into(), Value::Bool(self.cancelled));
+        if let Some(state) = &self.state {
+            out.insert("state".into(), Value::String(state.clone()));
+        }
+        Value::Object(out)
+    }
+}
+
+/// `cancelJob(jobId)`: markiert einen laufenden Job als abgebrochen.
+///
+/// Das gesetzte `cancelRequested` ist genau das Signal, das alle Runner im
+/// Original vor jedem Schritt prüfen. Die Folgeaktionen des Originals
+/// (`job.abort.abort()`, `child.kill('SIGTERM')`, `POST /interrupt`) gehören
+/// dem Runner-Slice — hier gibt es weder Prozess noch HTTP. Der Job bleibt
+/// `running`, bis der Runner ihn beendet; so macht es das JS auch.
+pub fn cancel_job(
+    state: &mut ImageServiceState,
+    job_id: &str,
+) -> Result<CancelOutcome, CancelJobError> {
+    let Some(job) = state.job_by_id(job_id).cloned() else {
+        return Err(CancelJobError::Gone);
+    };
+    let job_state = job.get("state").and_then(Value::as_str).unwrap_or("");
+    if job_state != "running" {
+        return Ok(CancelOutcome {
+            cancelled: false,
+            state: if job_state.is_empty() {
+                None
+            } else {
+                Some(job_state.to_string())
+            },
+        });
+    }
+    let mut updated = job;
+    updated["cancelRequested"] = Value::Bool(true);
+    state.update_job(updated);
+    Ok(CancelOutcome {
+        cancelled: true,
+        state: None,
+    })
+}
+
+/// `stop()`: Zustandsbereinigung ohne Prozess-Kill.
+///
+/// Wie im Original bleiben `engineId`/`modelId`/`url` und die Job-Historie
+/// stehen — nur der Laufzustand, der ComfyUI-Prozess und der aktuelle Job
+/// werden geräumt. Die `SIGKILL`s des Originals macht die Laufzeit.
+pub fn stop(state: &mut ImageServiceState) -> bool {
+    state.engine.state = EngineRunState::Stopped;
+    state.started_comfy = None;
+    state.job = None;
+    true
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,12 +1550,11 @@ mod tests {
         };
 
         let value = status(&state, &settings);
-        // `Math.round(41.6)` → 42; die Portierung führt gerundete Prozente als
-        // `f64` (siehe die Tests zu `public_job` in `image_service.rs`).
-        assert_eq!(value["job"]["percent"], json!(42.0));
+        // `Math.round(41.6)` → 42, als ganze Zahl wie bei `JSON.stringify`.
+        assert_eq!(value["job"]["percent"], json!(42));
         assert_eq!(value["job"]["speed"], json!(1.5));
         assert_eq!(value["job"]["lastLog"], json!("step 3/20 - 1.5it/s"));
-        assert_eq!(value["download"]["percent"], json!(0.0));
+        assert_eq!(value["download"]["percent"], json!(0));
         assert_eq!(value["download"]["state"], json!("running"));
     }
 
@@ -1618,5 +2169,514 @@ mod tests {
         let cleared = json!({ "comfy": { "url": "" } });
         let resolved = save_image_settings(&json!({}), &cleared, &root).expect("leere URL");
         assert_eq!(resolved.comfy.url, "http://127.0.0.1:8188");
+    }
+
+    /* --------------------------------- Jobs -------------------------------- */
+
+    /// Zustand mit laufendem sd-cpp-Server und geladenem Modell.
+    fn running_sd_state() -> ImageServiceState {
+        ImageServiceState {
+            engine: EngineState {
+                state: EngineRunState::Running,
+                engine_id: Some(SD_ENGINE.to_string()),
+                model_id: Some("sdxl-turbo".to_string()),
+                model_name: Some("SDXL Turbo".to_string()),
+                url: Some("http://127.0.0.1:10120".to_string()),
+                started_at: Some(1_700_000_000_000.0),
+                ..EngineState::default()
+            },
+            ..ImageServiceState::default()
+        }
+    }
+
+    /// `generate`-Kontext mit fester Uhr, festem Token und festem Ersatz-Seed.
+    fn gen_ctx<'a>(payload: &'a Value, settings: &'a ImageSettings) -> GenerateContext<'a> {
+        GenerateContext {
+            payload,
+            settings,
+            now_ms: 1_797_089_082_000.0,
+            token: "a1b2c3",
+            random_seed: 123_456,
+        }
+    }
+
+    #[test]
+    fn base36_entspricht_der_js_job_id() {
+        // `node -e "console.log((1797089082000).toString(36))"`
+        assert_eq!(base36(1_797_089_082_000), "mxkkfu6o");
+        assert_eq!(base36(0), "0");
+        assert_eq!(base36(35), "z");
+        assert_eq!(base36(36), "10");
+    }
+
+    #[test]
+    fn generate_legt_job_an_und_waehlt_den_sd_runner() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({ "prompt": "  eine katze  " });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        assert_eq!(outcome.job_id, "img-mxkkfu6o-a1b2c3");
+        assert_eq!(outcome.target, GenerateTarget::Sd);
+        assert_eq!(outcome.result(), json!({ "jobId": "img-mxkkfu6o-a1b2c3" }));
+
+        // Der Job liegt in der Historie und ist zugleich der aktuelle Job.
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.job, Some(outcome.job.clone()));
+
+        let job = &outcome.job;
+        assert_eq!(job["id"], json!("img-mxkkfu6o-a1b2c3"));
+        assert_eq!(job["state"], json!("running"));
+        assert_eq!(job["phase"], json!("queued"));
+        assert_eq!(job["percent"], json!(0));
+        assert_eq!(job["step"], Value::Null);
+        assert_eq!(job["total"], Value::Null);
+        assert_eq!(job["index"], Value::Null);
+        assert_eq!(job["count"], json!(1));
+        assert_eq!(job["engineId"], json!("sd-cpp"));
+        assert_eq!(job["modelId"], json!("sdxl-turbo"));
+        assert_eq!(job["modelName"], json!("SDXL Turbo"));
+        assert_eq!(job["prompt"], json!("eine katze"));
+        assert_eq!(job["files"], json!([]));
+        assert_eq!(job["error"], Value::Null);
+        assert_eq!(job["cancelRequested"], json!(false));
+        assert_eq!(job["child"], Value::Null);
+        assert_eq!(job["abort"], Value::Null);
+        assert_eq!(job["startedAt"], json!(1_797_089_082_000i64));
+        assert_eq!(job["finishedAt"], Value::Null);
+    }
+
+    #[test]
+    fn generate_klemmt_parameter_am_katalog() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({
+            "prompt": "katze",
+            "params": { "steps": 999, "cfg": 99, "width": 1000, "height": 100, "batch": 9, "seed": 7 }
+        });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        // Referenz: `normalizeParams('sdxl-turbo', {...})` im JS.
+        assert_eq!(
+            outcome.job["params"],
+            json!({
+                "steps": 8,
+                "cfg": 2,
+                "sampler": "euler_a",
+                "scheduler": "discrete",
+                "width": 1024,
+                "height": 256,
+                "seed": 7,
+                "batch": 4,
+                "negative": "blurry, low quality, watermark, text"
+            })
+        );
+        // `count: params.batch || 1`
+        assert_eq!(outcome.job["count"], json!(4));
+    }
+
+    #[test]
+    fn generate_nimmt_die_einstellungen_als_basis_und_payload_als_vorrang() {
+        let settings = image_settings(
+            &json!({ "params": { "steps": 2, "negative": "aus den Einstellungen" } }),
+            data_dir(),
+        );
+        let mut state = running_sd_state();
+        let payload = json!({ "prompt": "katze", "params": { "seed": 5 } });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        assert_eq!(outcome.job["params"]["steps"], json!(2));
+        assert_eq!(outcome.job["params"]["seed"], json!(5));
+        assert_eq!(
+            outcome.job["params"]["negative"],
+            json!("aus den Einstellungen")
+        );
+    }
+
+    #[test]
+    fn generate_uebernimmt_negative_prompt_aus_dem_payload() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({
+            "prompt": "katze",
+            "negative_prompt": "hässlich",
+            "params": { "negative": "wird überschrieben" }
+        });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        assert_eq!(outcome.job["params"]["negative"], json!("hässlich"));
+    }
+
+    #[test]
+    fn generate_setzt_den_ersatz_seed_wenn_keiner_kommt() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+
+        // Kein `seed` im Payload ⇒ `normalizeParams` liefert -1 ⇒ Ersatz-Seed.
+        let payload = json!({ "prompt": "katze" });
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+        assert_eq!(outcome.job["params"]["seed"], json!(123_456));
+
+        // Ausdrückliches `seed: -1` wird genauso ersetzt.
+        let mut second = running_sd_state();
+        let payload = json!({ "prompt": "katze", "params": { "seed": -1 } });
+        let outcome = generate(&mut second, &gen_ctx(&payload, &settings)).expect("Job");
+        assert_eq!(outcome.job["params"]["seed"], json!(123_456));
+
+        // `seed: 0` gilt im JS als gesetzt und bleibt stehen.
+        let mut third = running_sd_state();
+        let payload = json!({ "prompt": "katze", "params": { "seed": 0 } });
+        let outcome = generate(&mut third, &gen_ctx(&payload, &settings)).expect("Job");
+        assert_eq!(outcome.job["params"]["seed"], json!(0));
+    }
+
+    #[test]
+    fn generate_comfy_nutzt_die_comfy_parameter() {
+        let settings = settings_at(&data_dir());
+        let mut state = ImageServiceState {
+            engine: EngineState {
+                state: EngineRunState::Running,
+                engine_id: Some(COMFY_ENGINE.to_string()),
+                model_id: Some("ckpt:sd_xl_base_1.0.safetensors".to_string()),
+                model_name: Some("sd_xl_base_1.0.safetensors".to_string()),
+                url: Some("http://127.0.0.1:8188".to_string()),
+                ..EngineState::default()
+            },
+            ..ImageServiceState::default()
+        };
+        let payload = json!({
+            "prompt": "katze",
+            "params": {
+                "steps": 500, "cfg": 99, "width": 1000, "height": 100, "batch": 9,
+                "sampler": "dpmpp_2m", "scheduler": "karras", "seed": -1
+            }
+        });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        assert_eq!(outcome.target, GenerateTarget::Comfy);
+        assert_eq!(outcome.job["engineId"], json!("comfyui"));
+        assert_eq!(
+            outcome.job["modelId"],
+            json!("ckpt:sd_xl_base_1.0.safetensors")
+        );
+        assert_eq!(
+            outcome.job["params"],
+            json!({
+                "steps": 100,
+                "cfg": 30,
+                "width": 1024,
+                "height": 256,
+                "seed": 123_456,
+                "batch": 4,
+                "sampler": "dpmpp_2m",
+                "scheduler": "karras",
+                "negative": ""
+            })
+        );
+        assert_eq!(outcome.job["count"], json!(4));
+    }
+
+    #[test]
+    fn generate_ncnn_ergaenzt_budgets_und_geraetewahl() {
+        let settings = settings_at(&data_dir());
+        let mut state = ImageServiceState {
+            engine: EngineState {
+                state: EngineRunState::Running,
+                engine_id: Some(NCNN_ENGINE.to_string()),
+                model_id: Some("minimax-h3-ncnn".to_string()),
+                model_name: Some("MiniMax H3 Image".to_string()),
+                ..EngineState::default()
+            },
+            ..ImageServiceState::default()
+        };
+        let payload = json!({
+            "prompt": "katze",
+            "params": { "ramBudget": 12.6, "vramBudget": 0, "roughMode": "light", "batch": 2 }
+        });
+
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        assert_eq!(outcome.target, GenerateTarget::Ncnn);
+        let params = &outcome.job["params"];
+        assert_eq!(params["steps"], json!(6));
+        assert_eq!(params["batch"], json!(2));
+        assert_eq!(params["seed"], json!(123_456));
+        // `toBudget(12.6)` ⇒ 13, `toBudget(0)` ⇒ null.
+        assert_eq!(params["ramBudget"], json!(13));
+        assert_eq!(params["vramBudget"], Value::Null);
+        assert_eq!(params["roughMode"], json!("light"));
+        // Fehlendes `gpuId` wird wie `null` behandelt.
+        assert_eq!(params["gpuId"], Value::Null);
+    }
+
+    #[test]
+    fn generate_ohne_geladenes_modell_scheitert() {
+        let settings = settings_at(&data_dir());
+        let payload = json!({ "prompt": "katze" });
+
+        // Engine gestoppt.
+        let mut stopped = ImageServiceState::default();
+        let error =
+            generate(&mut stopped, &gen_ctx(&payload, &settings)).expect_err("nicht bereit");
+        assert_eq!(error, GenerateError::NotReady);
+        assert_eq!(error.code(), "img.error.notReady");
+        assert!(stopped.jobs.is_empty());
+
+        // Engine läuft, aber ohne Modell.
+        let mut without_model = running_sd_state();
+        without_model.engine.model_id = None;
+        let error =
+            generate(&mut without_model, &gen_ctx(&payload, &settings)).expect_err("kein Modell");
+        assert_eq!(error, GenerateError::NotReady);
+
+        // Leere Modell-ID zählt wie keine Modell-ID (`!engineState.modelId`).
+        let mut empty_model = running_sd_state();
+        empty_model.engine.model_id = Some(String::new());
+        let error =
+            generate(&mut empty_model, &gen_ctx(&payload, &settings)).expect_err("leere ID");
+        assert_eq!(error, GenerateError::NotReady);
+    }
+
+    #[test]
+    fn generate_waehrend_eines_laufenden_jobs_scheitert() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        state.job = Some(json!({ "id": "alt", "state": "running" }));
+        let payload = json!({ "prompt": "katze" });
+
+        let error = generate(&mut state, &gen_ctx(&payload, &settings)).expect_err("belegt");
+        assert_eq!(error, GenerateError::Busy);
+        assert_eq!(error.code(), "img.error.busy");
+
+        // Ein beendeter Job blockiert nicht.
+        state.job = Some(json!({ "id": "alt", "state": "done" }));
+        assert!(generate(&mut state, &gen_ctx(&payload, &settings)).is_ok());
+    }
+
+    #[test]
+    fn generate_mit_leerem_oder_zu_langem_prompt_scheitert() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+
+        let blank = json!({ "prompt": "   " });
+        let error = generate(&mut state, &gen_ctx(&blank, &settings)).expect_err("leer");
+        assert_eq!(error, GenerateError::PromptEmpty);
+        assert_eq!(error.code(), "img.error.promptEmpty");
+
+        let missing = json!({});
+        let error = generate(&mut state, &gen_ctx(&missing, &settings)).expect_err("fehlt");
+        assert_eq!(error, GenerateError::PromptEmpty);
+
+        let long = json!({ "prompt": "a".repeat(MAX_PROMPT_LENGTH + 1) });
+        let error = generate(&mut state, &gen_ctx(&long, &settings)).expect_err("zu lang");
+        assert_eq!(error, GenerateError::PromptLong);
+        assert_eq!(error.code(), "img.error.promptLong");
+
+        // Genau an der Grenze ist erlaubt.
+        let edge = json!({ "prompt": "a".repeat(MAX_PROMPT_LENGTH) });
+        assert!(generate(&mut state, &gen_ctx(&edge, &settings)).is_ok());
+    }
+
+    #[test]
+    fn generate_mit_unbekannter_engine_scheitert_ohne_job() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        state.engine.engine_id = Some("unbekannt".to_string());
+        let payload = json!({ "prompt": "katze" });
+
+        let error = generate(&mut state, &gen_ctx(&payload, &settings)).expect_err("kein Runner");
+        assert_eq!(
+            error,
+            GenerateError::UnknownEngine {
+                id: "unbekannt".to_string()
+            }
+        );
+        assert_eq!(error.code(), "img.error.engineUnknown");
+        assert!(state.jobs.is_empty());
+        assert!(state.job.is_none());
+    }
+
+    #[test]
+    fn generate_ignoriert_einen_laufenden_download() {
+        // 1:1: `generate()` prüft den Download-Guard im Original NICHT
+        // (der gilt für `installEngine`/`downloadModel`). Hier festgehalten,
+        // damit die Semantik nicht stillschweigend „verbessert“ wird.
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        state.download = Some(json!({ "kind": "model", "modelId": "sd-1.5", "state": "running" }));
+        let payload = json!({ "prompt": "katze" });
+
+        assert!(generate(&mut state, &gen_ctx(&payload, &settings)).is_ok());
+    }
+
+    #[test]
+    fn generate_kappt_die_job_historie_auf_zwoelf() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let mut ids = Vec::new();
+
+        for index in 0..13 {
+            let token = format!("t{index:05}");
+            let payload = json!({ "prompt": "katze" });
+            let ctx = GenerateContext {
+                payload: &payload,
+                settings: &settings,
+                now_ms: 1_797_089_082_000.0 + f64::from(index),
+                token: &token,
+                random_seed: 1,
+            };
+            let outcome = generate(&mut state, &ctx).expect("Job");
+            // Der Runner würde den Job beenden; hier direkt nachziehen.
+            let mut finished = outcome.job.clone();
+            finished["state"] = json!("done");
+            state.update_job(finished);
+            ids.push(outcome.job_id);
+        }
+
+        assert_eq!(state.jobs.len(), MAX_JOBS);
+        assert_eq!(state.jobs[0]["id"], json!(ids[1]));
+        assert_eq!(state.jobs[MAX_JOBS - 1]["id"], json!(ids[12]));
+        assert_eq!(
+            state.job.as_ref().expect("aktueller Job")["id"],
+            json!(ids[12])
+        );
+        // Die älteste ID fällt aus Historie und Abfrage.
+        assert!(job_status(&state, &ids[0]).is_none());
+        assert!(job_status(&state, &ids[12]).is_some());
+    }
+
+    #[test]
+    fn job_status_projiziert_rundet_und_kuerzt_den_prompt() {
+        let mut state = running_sd_state();
+        state.engine.logs = vec!["load model".to_string(), "step 3/20 - 3.2it/s".to_string()];
+        state.update_job(json!({
+            "id": "job-1",
+            "state": "running",
+            "phase": "sampling",
+            "percent": 41.6,
+            "step": 0,
+            "total": 20,
+            "index": 2,
+            "count": 4,
+            "startedAt": 1_700_000_000_000i64,
+            "finishedAt": 0,
+            "error": "",
+            "modelId": "sdxl-turbo",
+            "engineId": "sd-cpp",
+            "prompt": "p".repeat(600),
+            "files": [{
+                "id": "a", "file": "a.png", "width": 1024, "height": 1024,
+                "seed": 7, "extra": "wird nicht ausgeliefert"
+            }]
+        }));
+
+        let value = job_status(&state, "job-1").expect("Projektion");
+
+        assert_eq!(value["percent"], json!(42));
+        // `job.step || null` — 0 wird zu null.
+        assert_eq!(value["step"], Value::Null);
+        assert_eq!(value["total"], json!(20));
+        assert_eq!(value["index"], json!(2));
+        assert_eq!(value["count"], json!(4));
+        assert_eq!(value["finishedAt"], Value::Null);
+        assert_eq!(value["error"], Value::Null);
+        assert_eq!(value["speed"], json!(3.2));
+        assert_eq!(value["lastLog"], json!("step 3/20 - 3.2it/s"));
+        assert_eq!(value["prompt"].as_str().expect("Prompt").len(), 500);
+        assert_eq!(
+            value["files"],
+            json!([{ "id": "a", "file": "a.png", "width": 1024, "height": 1024, "seed": 7 }])
+        );
+        // Genau die Felder aus `publicJob`, nichts mehr.
+        let keys = value.as_object().expect("Objekt");
+        assert_eq!(keys.len(), 17);
+        assert!(!keys.contains_key("params"));
+        assert!(!keys.contains_key("cancelRequested"));
+    }
+
+    #[test]
+    fn job_status_liefert_null_fuer_unbekannte_ids() {
+        let state = running_sd_state();
+        assert!(job_status(&state, "gibts-nicht").is_none());
+        assert!(job_status(&state, "").is_none());
+    }
+
+    #[test]
+    fn cancel_job_markiert_laufenden_job_und_meldet_abbruch() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({ "prompt": "katze" });
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        let cancel = cancel_job(&mut state, &outcome.job_id).expect("Abbruch");
+
+        assert_eq!(cancel.result(), json!({ "cancelled": true }));
+        // Signal in Historie UND aktuellem Job; der Zustand bleibt bis zum
+        // Runner-Ende `running` (wie im Original).
+        assert_eq!(state.jobs[0]["cancelRequested"], json!(true));
+        assert_eq!(
+            state.job.as_ref().expect("aktueller Job")["cancelRequested"],
+            json!(true)
+        );
+        assert_eq!(state.jobs[0]["state"], json!("running"));
+    }
+
+    #[test]
+    fn cancel_job_meldet_den_zustand_eines_beendeten_jobs() {
+        let mut state = running_sd_state();
+        state.update_job(json!({ "id": "job-1", "state": "done", "cancelRequested": false }));
+
+        let cancel = cancel_job(&mut state, "job-1").expect("bekannter Job");
+
+        assert_eq!(
+            cancel.result(),
+            json!({ "cancelled": false, "state": "done" })
+        );
+        assert_eq!(state.jobs[0]["cancelRequested"], json!(false));
+    }
+
+    #[test]
+    fn cancel_job_meldet_unbekannte_ids_als_weg() {
+        let mut state = running_sd_state();
+        let error = cancel_job(&mut state, "gibts-nicht").expect_err("unbekannt");
+        assert_eq!(error, CancelJobError::Gone);
+        assert_eq!(error.code(), "img.error.jobGone");
+    }
+
+    #[test]
+    fn stop_raeumt_engine_job_und_comfy_prozess_ab() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({ "prompt": "katze" });
+        generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+        state.started_comfy = Some(json!({ "pid": 4711 }));
+
+        assert!(stop(&mut state));
+
+        assert_eq!(state.engine.state, EngineRunState::Stopped);
+        assert!(state.job.is_none());
+        assert!(state.started_comfy.is_none());
+        // Wie im Original bleiben Engine-Kennung und Adresse stehen.
+        assert_eq!(state.engine.engine_id.as_deref(), Some(SD_ENGINE));
+        assert_eq!(state.engine.url.as_deref(), Some("http://127.0.0.1:10120"));
+    }
+
+    #[test]
+    fn stop_behaelt_die_job_historie() {
+        let settings = settings_at(&data_dir());
+        let mut state = running_sd_state();
+        let payload = json!({ "prompt": "katze" });
+        let outcome = generate(&mut state, &gen_ctx(&payload, &settings)).expect("Job");
+
+        stop(&mut state);
+
+        // `jobs` bleibt im JS unangetastet — `jobStatus` findet alte Jobs weiter.
+        assert_eq!(state.jobs.len(), 1);
+        assert!(job_status(&state, &outcome.job_id).is_some());
     }
 }
