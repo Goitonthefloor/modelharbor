@@ -331,6 +331,7 @@ dependencies = [
  "sha2",
  "tar",
  "tokio",
+ "tokio-rustls",
  "zip",
 ]
 

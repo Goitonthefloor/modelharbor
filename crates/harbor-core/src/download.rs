@@ -269,28 +269,11 @@ pub fn hf_resolve_url(repo: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::test_https;
 
-    /// Minimaler HTTP/1.1-Server auf Loopback: eine Antwort pro Verbindung,
-    /// alle Anfrage-Koepfe werden mitgeschrieben, damit Tests den `Range`-Header
-    /// pruefen koennen.
-    struct TestServer {
-        base: String,
-        requests: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl TestServer {
-        fn url(&self, path: &str) -> String {
-            format!("{}{path}", self.base)
-        }
-
-        fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
+    /// Alle Tests fahren einen echten TLS-Server auf Loopback an
+    /// (`crate::test_https`). Der Client vertraut ausschliesslich dem
+    /// Fixture-Zertifikat; die Kette wird also geprueft, nicht abgeschaltet.
     fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
         let mut head = format!(
             "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -303,45 +286,6 @@ mod tests {
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(body);
         bytes
-    }
-
-    async fn spawn_server<H>(handler: H) -> TestServer
-    where
-        H: Fn(&str) -> Vec<u8> + Send + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&requests);
-        tokio::spawn(async move {
-            for _ in 0..8 {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match socket.read(&mut chunk).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let head = String::from_utf8_lossy(&buf).to_string();
-                seen.lock().unwrap().push(head.clone());
-                let _ = socket.write_all(&handler(&head)).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-        TestServer {
-            base: format!("http://{addr}"),
-            requests,
-        }
     }
 
     /// Frisches Arbeitsverzeichnis pro Test unter `target/test-tmp`.
@@ -362,7 +306,7 @@ mod tests {
     async fn fresh_download_writes_whole_file_and_reports_progress() {
         let body = vec![7u8; 100];
         let expected = body.clone();
-        let server = spawn_server(move |_| {
+        let server = test_https::spawn_server(move |_| {
             response(
                 "200 OK",
                 &[("Content-Type", "application/octet-stream")],
@@ -375,9 +319,15 @@ mod tests {
         let dest = dir.join("model.gguf");
 
         let mut seen = Vec::new();
-        let outcome = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |p| {
-            seen.push((p.received, p.total));
-        })
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |p| {
+                seen.push((p.received, p.total));
+            },
+        )
         .await
         .unwrap();
 
@@ -393,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn resume_sends_range_and_appends() {
         let tail = vec![9u8; 70];
-        let server = spawn_server(move |head| {
+        let server = test_https::spawn_server(move |head| {
             let lower = head.to_lowercase();
             if lower.contains("range: bytes=30-") {
                 response(
@@ -410,9 +360,15 @@ mod tests {
         let dest = dir.join("model.gguf.part");
         std::fs::write(&dest, vec![7u8; 30]).unwrap();
 
-        let outcome = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |_| {})
-            .await
-            .unwrap();
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome.bytes, 100);
         assert_eq!(outcome.total, Some(100));
@@ -425,15 +381,21 @@ mod tests {
     async fn server_ignoring_range_truncates_instead_of_counting_twice() {
         let body = vec![5u8; 100];
         let served = body.clone();
-        let server = spawn_server(move |_| response("200 OK", &[], &served)).await;
+        let server = test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
         let dir = scratch("download-ignore-range");
         let dest = dir.join("model.gguf.part");
         std::fs::write(&dest, vec![1u8; 30]).unwrap();
 
         let mut last = 0u64;
-        let outcome = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |p| {
-            last = p.received;
-        })
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |p| {
+                last = p.received;
+            },
+        )
         .await
         .unwrap();
 
@@ -446,14 +408,21 @@ mod tests {
 
     #[tokio::test]
     async fn http_416_on_existing_file_means_already_complete() {
-        let server = spawn_server(|_| response("416 Range Not Satisfiable", &[], &[])).await;
+        let server =
+            test_https::spawn_server(|_| response("416 Range Not Satisfiable", &[], &[])).await;
         let dir = scratch("download-416");
         let dest = dir.join("model.gguf.part");
         std::fs::write(&dest, vec![2u8; 42]).unwrap();
 
-        let outcome = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |_| {})
-            .await
-            .unwrap();
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
 
         assert!(outcome.already_complete);
         assert_eq!(outcome.bytes, 42);
@@ -463,13 +432,19 @@ mod tests {
 
     #[tokio::test]
     async fn forbidden_is_a_distinct_error_not_a_plain_http_status() {
-        let server = spawn_server(|_| response("403 Forbidden", &[], b"no")).await;
+        let server = test_https::spawn_server(|_| response("403 Forbidden", &[], b"no")).await;
         let dir = scratch("download-403");
         let dest = dir.join("model.gguf");
 
-        let err = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |_| {})
-            .await
-            .unwrap_err();
+        let err = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, DownloadError::Refused));
         assert_eq!(err.key(), "error.downloadRefused");
@@ -478,24 +453,58 @@ mod tests {
 
     #[tokio::test]
     async fn other_statuses_carry_their_code() {
-        let server = spawn_server(|_| response("500 Internal Server Error", &[], &[])).await;
+        let server =
+            test_https::spawn_server(|_| response("500 Internal Server Error", &[], &[])).await;
         let dir = scratch("download-500");
         let dest = dir.join("model.gguf");
 
-        let err = download_to_file(&client(), &server.url("/model.gguf"), &dest, true, |_| {})
-            .await
-            .unwrap_err();
+        let err = download_to_file(
+            &test_https::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, DownloadError::Http(500)));
         assert_eq!(err.key(), "error.downloadFailedHttp");
         assert_eq!(err.status(), Some(500));
     }
 
+    /// Gegenprobe zur Zertifikatspruefung: derselbe TLS-Server, aber der
+    /// Produktions-Client (`super::client()`) ohne das Fixture als Root.
+    /// Ohne diese Probe waere „alle Tests laufen ueber HTTPS“ auch wahr, wenn
+    /// die Kette gar nicht geprueft wuerde.
+    #[tokio::test]
+    async fn untrusted_root_is_rejected() {
+        let server = test_https::spawn_server(|_| response("200 OK", &[], b"x")).await;
+        let dir = scratch("download-untrusted-root");
+        let dest = dir.join("model.gguf");
+
+        let err = download_to_file(
+            &super::client(),
+            &server.url("/model.gguf"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, DownloadError::Network),
+            "Zertifikat muss abgelehnt werden, war aber: {err}"
+        );
+        assert!(!dest.exists());
+    }
+
     #[tokio::test]
     async fn relative_redirect_location_is_followed() {
         let body = vec![3u8; 16];
         let served = body.clone();
-        let server = spawn_server(move |head| {
+        let server = test_https::spawn_server(move |head| {
             if head.starts_with("GET /start") {
                 response("302 Found", &[("Location", "/real/model.gguf")], &[])
             } else {
@@ -506,9 +515,15 @@ mod tests {
         let dir = scratch("download-redirect");
         let dest = dir.join("model.gguf");
 
-        let outcome = download_to_file(&client(), &server.url("/start"), &dest, true, |_| {})
-            .await
-            .unwrap();
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/start"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome.bytes, 16);
         assert_eq!(std::fs::read(&dest).unwrap(), body);

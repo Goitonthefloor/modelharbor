@@ -42,6 +42,9 @@ pub mod updater;
 pub mod window_guard;
 
 #[cfg(test)]
+pub(crate) mod test_https;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn scaffold_compiles() {
