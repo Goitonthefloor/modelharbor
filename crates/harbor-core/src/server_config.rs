@@ -12,8 +12,13 @@
 //! by every local user. llama-server reads it from `LLAMA_API_KEY`, the app's own
 //! ONNX server from `MH_ONNX_API_KEY` (child env only).
 
+use std::net::IpAddr;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::hardware::{CommandRunner, SystemCommandRunner};
 
 /// Stable model name for agents — stays the same when the model changes.
 pub const MODEL_ALIAS: &str = "ModelHarbor";
@@ -294,6 +299,324 @@ fn base64url(bytes: &[u8]) -> String {
         }
         if chunk.len() > 2 {
             out.push(ALPHABET[triple as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/* ------------------------------------------------------------------ */
+/* LAN-Adressen: welche IPv4-Adressen kann ein Agent im Netz ansprechen? */
+/* ------------------------------------------------------------------ */
+
+/// Eine Interface-Adresse wie ein Eintrag aus `os.networkInterfaces()`:
+/// Adresse, Familie (`"IPv4"`/`"IPv6"`) und das Loopback-Merkmal.
+///
+/// Das Original bekommt diese Liste fertig von Node. Hier füllt sie
+/// [`interface_addresses`] aus der Ausgabe des jeweiligen Systemkommandos —
+/// die Struktur bleibt, damit `lan_addresses` gegen eine vorgegebene Liste
+/// testbar ist (kein Netzwerk, kein Prozess im Test).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceAddress {
+    pub address: String,
+    pub family: String,
+    pub internal: bool,
+}
+
+impl InterfaceAddress {
+    /// Externe IPv4-Adresse (der Regelfall in `ip`/`ifconfig`-Ausgaben).
+    pub fn ipv4(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            family: "IPv4".to_string(),
+            internal: false,
+        }
+    }
+
+    /// Loopback-Adresse, wie Node sie als `internal: true` meldet.
+    pub fn loopback(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            family: "IPv4".to_string(),
+            internal: true,
+        }
+    }
+
+    /// IPv6-Adresse (wird von `lan_addresses` verworfen, aber `os.networkInterfaces`
+    /// liefert sie mit — der Filter muss sie also sehen).
+    pub fn ipv6(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            internal: false,
+            family: "IPv6".to_string(),
+        }
+    }
+}
+
+/// Alle LAN-fähigen IPv4-Adressen dieses Rechners.
+///
+/// Entspricht `lanAddresses()` aus `electron/server-config.js`:
+/// nur `family === 'IPv4'`, nur nicht-interne Interfaces.
+pub fn lan_addresses() -> Vec<String> {
+    lan_addresses_with(&SystemCommandRunner::default(), current_platform())
+}
+
+/// Wie [`lan_addresses`], aber mit injiziertem Kommando-Runner und
+/// Plattformname (`process.platform`: `linux`, `win32`, `darwin`).
+///
+/// Derselbe `CommandRunner` wie in [`crate::hardware`] — kein zweiter Runner,
+/// damit Test-Doubles und Zeitlimits identisch bleiben.
+pub fn lan_addresses_with(cmd: &dyn CommandRunner, platform: &str) -> Vec<String> {
+    lan_addresses_from(&interface_addresses(cmd, platform))
+}
+
+/// Filtert und sortiert eine vorgegebene Interface-Liste.
+///
+/// Wie im Original: nur IPv4, `internal` fliegt raus. Zusätzlich fliegen
+/// Loopback-Adressen auch dann raus, wenn das Flag fehlt — die
+/// Kommando-Ausgaben kennen kein `internal`, und `127.0.0.1` als „LAN-Adresse“
+/// wäre für einen Agenten wertlos. Doppelte Adressen (mehrere Interfaces)
+/// bleiben einmalig. Abweichung mit Absicht: sortiert statt
+/// Interface-Reihenfolge, damit Tests und Anzeige stabil sind.
+pub fn lan_addresses_from(addrs: &[InterfaceAddress]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in addrs {
+        if entry.family != "IPv4" || entry.internal {
+            continue;
+        }
+        let trimmed = entry.address.trim().to_string();
+        if trimmed.is_empty() || is_loopback(&trimmed) || out.contains(&trimmed) {
+            continue;
+        }
+        out.push(trimmed);
+    }
+    out.sort();
+    out
+}
+
+/// `process.platform` des laufenden Systems (nur die drei Zweige, die
+/// [`interface_addresses`] kennt).
+fn current_platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+fn is_loopback(address: &str) -> bool {
+    IpAddr::from_str(address).is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Adressen aus dem System abfragen. Linux kennt `ip -4 -o addr show`
+/// (iproute2), macOS `ifconfig`, Windows `Get-NetIPAddress` mit `ipconfig`
+/// als Rückfall. Kein Eintrag dort ist ein normaler Zustand (Rechner ohne
+/// Netz) — dann bleibt die Liste leer, Fehler werden nicht geworfen.
+fn interface_addresses(cmd: &dyn CommandRunner, platform: &str) -> Vec<InterfaceAddress> {
+    match platform {
+        "win32" => windows_addresses(cmd),
+        "darwin" => macos_addresses(cmd),
+        _ => linux_addresses(cmd),
+    }
+}
+
+fn linux_addresses(cmd: &dyn CommandRunner) -> Vec<InterfaceAddress> {
+    if let Some(out) = cmd.run("ip", &["-4", "-o", "addr", "show"]) {
+        let entries = parse_ip_addr(&out);
+        if !entries.is_empty() {
+            // Node/libuv nimmt nur Interfaces mit IFF_UP+IFF_RUNNING
+            // (`uv__ifaddr_exclude`). Ohne diesen Filter erscheint eine Brücke
+            // ohne Carrier (docker0, `state DOWN`) als LAN-Adresse, die kein
+            // Agent erreichen kann — Node listet sie genauso wenig.
+            let aktiv = cmd
+                .run("ip", &["-o", "link", "show"])
+                .map(|links| parse_link_flags(&links));
+            return entries
+                .into_iter()
+                .filter(|(name, address)| {
+                    address.internal
+                        || aktiv
+                            .as_ref()
+                            .is_none_or(|aktiv| aktiv.iter().any(|a| a == name))
+                })
+                .map(|(_, address)| address)
+                .collect();
+        }
+    }
+    // Ohne iproute2: `hostname -I` listet alle Adressen ohne Interface-Namen.
+    cmd.run("hostname", &["-I"])
+        .map(|out| parse_address_list(&out))
+        .unwrap_or_default()
+}
+
+fn macos_addresses(cmd: &dyn CommandRunner) -> Vec<InterfaceAddress> {
+    cmd.run("ifconfig", &[])
+        .map(|out| parse_ifconfig(&out))
+        .unwrap_or_default()
+}
+
+fn windows_addresses(cmd: &dyn CommandRunner) -> Vec<InterfaceAddress> {
+    // Objektmodell statt Textausgabe: `Get-NetIPAddress` ist unabhängig von der
+    // Systemsprache, `ipconfig` ist es nicht.
+    const SCRIPT: &str = "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }";
+    if let Some(out) = cmd.run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+    ) {
+        let parsed = parse_address_list(&out);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    // Rückfall für Systeme ohne das NetTCPIP-Modul. „IPv4“ steckt auch in der
+    // lokalisierten Ausgabe (z. B. „IPv4-Adresse“), nur das Layout wechselt.
+    cmd.run("ipconfig", &[])
+        .map(|out| parse_ipconfig(&out))
+        .unwrap_or_default()
+}
+
+/// `ip -4 -o addr show` zeilenweise: `<nr>: <iface> inet <addr>/<len> …`.
+/// Gibt Interface-Namen und Adresse zurück — der Name entscheidet später über
+/// `IFF_RUNNING` (siehe [`parse_link_flags`]).
+fn parse_ip_addr(output: &str) -> Vec<(String, InterfaceAddress)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        // Erster Token ist der Interface-INDEX mit Doppelpunkt (`2:`), erst der
+        // zweite der Name.
+        let Some(index) = tokens.next() else { continue };
+        if !index.ends_with(':') {
+            continue;
+        }
+        let Some(name) = tokens.next() else { continue };
+        let name = name.to_string();
+        let rest: Vec<&str> = tokens.collect();
+        let Some(pos) = rest.iter().position(|token| *token == "inet") else {
+            continue;
+        };
+        let Some(value) = rest.get(pos + 1) else {
+            continue;
+        };
+        let address = value.split('/').next().unwrap_or_default();
+        if address.is_empty() {
+            continue;
+        }
+        // `scope host` ist Loopback; `lo` heißt auf jedem Linux so.
+        let host_scope = rest.contains(&"scope") && rest.contains(&"host");
+        let entry = if name == "lo" || host_scope || is_loopback(address) {
+            InterfaceAddress::loopback(address)
+        } else {
+            InterfaceAddress::ipv4(address)
+        };
+        out.push((name, entry));
+    }
+    out
+}
+
+/// `ip -o link show` zeilenweise: `<nr>: <iface>: <FLAGS> mtu …`.
+/// Liefert die Namen der Interfaces mit `IFF_UP` UND `IFF_RUNNING` —
+/// iproute2 zeigt `IFF_RUNNING` als `LOWER_UP` an.
+fn parse_link_flags(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((_, rest)) = line.split_once(": ") else {
+            continue;
+        };
+        let Some((name, after)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some(start) = after.find('<') else {
+            continue;
+        };
+        let Some(end) = after.find('>') else { continue };
+        let flags: Vec<&str> = after[start + 1..end].split(',').collect();
+        if flags.contains(&"UP") && flags.contains(&"LOWER_UP") {
+            out.push(name.trim().to_string());
+        }
+    }
+    out
+}
+
+/// `ifconfig` auf macOS: Interface-Kopfzeilen ohne Einrückung, darunter
+/// eingerückte `inet <addr> netmask …`-Zeilen. `lo0` ist Loopback.
+fn parse_ifconfig(output: &str) -> Vec<InterfaceAddress> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current = line
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first() != Some(&"inet") {
+            continue;
+        }
+        let Some(address) = tokens.get(1) else {
+            continue;
+        };
+        let address = *address;
+        // IPv6-Zeilen heißen `inet6`, fallen oben schon raus; ein `%scope`
+        // hängt nur an IPv6-Adressen.
+        if address.contains(':') || address.is_empty() {
+            continue;
+        }
+        out.push(if current == "lo0" || is_loopback(address) {
+            InterfaceAddress::loopback(address)
+        } else {
+            InterfaceAddress::ipv4(address)
+        });
+    }
+    out
+}
+
+/// Adressen als Whitespace-getrennte Liste: `Get-NetIPAddress` liefert eine
+/// pro Zeile, `hostname -I` alle in einer Zeile — für beide reicht derselbe
+/// Blick auf die Tokens.
+fn parse_address_list(output: &str) -> Vec<InterfaceAddress> {
+    let mut out = Vec::new();
+    for token in output.split_whitespace() {
+        match IpAddr::from_str(token) {
+            Ok(ip) if ip.is_ipv4() => {
+                if ip.is_loopback() {
+                    out.push(InterfaceAddress::loopback(token));
+                } else {
+                    out.push(InterfaceAddress::ipv4(token));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `ipconfig` (Fallback): nur Zeilen mit „IPv4“, Adresse steht hinter dem `:`.
+/// Subnetzmasken und Gateways fallen damit raus, ohne dass ihre Beschriftung
+/// übersetzt werden müsste.
+fn parse_ipconfig(output: &str) -> Vec<InterfaceAddress> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        if !line.contains("IPv4") {
+            continue;
+        }
+        let Some((_, value)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let address = value.trim();
+        match IpAddr::from_str(address) {
+            Ok(ip) if ip.is_ipv4() => {
+                if ip.is_loopback() {
+                    out.push(InterfaceAddress::loopback(address));
+                } else {
+                    out.push(InterfaceAddress::ipv4(address));
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -852,5 +1175,165 @@ mod tests {
         assert_eq!(base64url(b"ab"), "YWI");
         assert_eq!(base64url(b"abc"), "YWJj");
         assert_eq!(base64url(&[0xfb, 0xff, 0xbf]), "-_-_");
+    }
+
+    /* ---------------- LAN-Adressen (lanAddresses) ---------------- */
+
+    /// Kommando-Runner, der nur fest hinterlegte Antworten kennt.
+    struct FakeRunner {
+        answers: Vec<(String, Option<String>)>,
+    }
+
+    impl FakeRunner {
+        fn new(answers: &[(&str, Option<&str>)]) -> Self {
+            Self {
+                answers: answers
+                    .iter()
+                    .map(|(key, out)| ((*key).to_string(), out.map(str::to_string)))
+                    .collect(),
+            }
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+            let full = if args.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("{cmd} {}", args.join(" "))
+            };
+            self.answers
+                .iter()
+                .find(|(key, _)| *key == cmd || *key == full)
+                .and_then(|(_, out)| out.clone())
+        }
+    }
+
+    const IP_AUSGABE: &str = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: ens18    inet 192.0.2.50/24 metric 100 brd 192.0.2.255 scope global dynamic ens18\\       valid_lft 3043sec
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever
+4: br-abc    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-abc\\       valid_lft forever
+";
+
+    /// Zugehörige Link-Ausgabe: `docker0` hat keinen Carrier (`NO-CARRIER`,
+    /// kein `LOWER_UP`) — Node listet es deshalb NICHT.
+    const LINK_AUSGABE: &str = "\
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN
+2: ens18: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP
+3: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN
+4: br-abc: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP
+";
+
+    #[test]
+    fn lan_addresses_haelt_nur_externe_ipv4_adressen() {
+        let liste = vec![
+            InterfaceAddress::ipv4("192.0.2.90"),
+            InterfaceAddress::loopback("127.0.0.1"),
+            InterfaceAddress::ipv6("2001:db8::1"),
+            InterfaceAddress::ipv4("192.0.2.10"),
+            // Doppelte Adresse (mehrere Interfaces) bleibt einmalig.
+            InterfaceAddress::ipv4("192.0.2.10"),
+            // Loopback ohne Flag muss trotzdem raus (Kommando-Ausgaben kennen kein internal).
+            InterfaceAddress::ipv4("127.0.0.5"),
+            InterfaceAddress::ipv4("  "),
+        ];
+        assert_eq!(
+            lan_addresses_from(&liste),
+            vec!["192.0.2.10".to_string(), "192.0.2.90".to_string()]
+        );
+        assert!(lan_addresses_from(&[]).is_empty());
+    }
+
+    #[test]
+    fn lan_addresses_liest_die_linux_ausgabe() {
+        let runner = FakeRunner::new(&[
+            ("ip -4 -o addr show", Some(IP_AUSGABE)),
+            ("ip -o link show", Some(LINK_AUSGABE)),
+        ]);
+        // Loopback und die Brücke ohne Carrier (docker0) fliegen raus; die
+        // aktive Brücke und das LAN bleiben — genau wie bei
+        // `os.networkInterfaces()`: libuv nimmt nur IFF_UP+IFF_RUNNING.
+        assert_eq!(
+            lan_addresses_with(&runner, "linux"),
+            vec!["172.18.0.1".to_string(), "192.0.2.50".to_string()]
+        );
+        // Ohne Link-Abfrage wird nicht überfiltert: alle Adressen bleiben.
+        let ohne_link = FakeRunner::new(&[("ip -4 -o addr show", Some(IP_AUSGABE))]);
+        assert_eq!(
+            lan_addresses_with(&ohne_link, "linux"),
+            vec![
+                "172.17.0.1".to_string(),
+                "172.18.0.1".to_string(),
+                "192.0.2.50".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn lan_addresses_faellt_ohne_iproute2_auf_hostname_zurueck() {
+        let runner = FakeRunner::new(&[
+            ("ip", None),
+            ("hostname -I", Some("192.0.2.50 2001:db8::1 10.0.0.7\n")),
+        ]);
+        assert_eq!(
+            lan_addresses_with(&runner, "linux"),
+            vec!["10.0.0.7".to_string(), "192.0.2.50".to_string()]
+        );
+        // Gar keine Quelle: leere Liste, kein Fehler.
+        let stumm = FakeRunner::new(&[]);
+        assert!(lan_addresses_with(&stumm, "linux").is_empty());
+    }
+
+    #[test]
+    fn lan_addresses_liest_windows_und_macos_ausgaben() {
+        let powershell = FakeRunner::new(&[("powershell", Some("127.0.0.1\n192.0.2.77\n"))]);
+        assert_eq!(
+            lan_addresses_with(&powershell, "win32"),
+            vec!["192.0.2.77".to_string()]
+        );
+
+        // Ohne NetTCPIP-Modul: `ipconfig`, deutsche Ausgabe.
+        const IPCONFIG: &str = "\
+Drahtgebundene LAN-Verbindung Ethernet-Adapter:
+   Verbindungsspezifisches DNS-Suffix:  :
+   IPv4-Adresse: 192.0.2.77
+   Subnetzmaske: 255.255.255.0
+   Standardgateway: 192.0.2.1
+";
+        let ipconfig = FakeRunner::new(&[("powershell", None), ("ipconfig", Some(IPCONFIG))]);
+        assert_eq!(
+            lan_addresses_with(&ipconfig, "win32"),
+            vec!["192.0.2.77".to_string()]
+        );
+
+        const IFCONFIG: &str = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet6 fe80::1%en0 prefixlen 64 secured scopeid 0x6
+\tinet 192.0.2.51 netmask 0xffffff00 broadcast 192.0.2.255
+";
+        let ifconfig = FakeRunner::new(&[("ifconfig", Some(IFCONFIG))]);
+        assert_eq!(
+            lan_addresses_with(&ifconfig, "darwin"),
+            vec!["192.0.2.51".to_string()]
+        );
+    }
+
+    #[test]
+    fn lan_addresses_auf_diesem_system_sind_plausibel() {
+        // Echter Systemaufruf: darf leer sein (Rechner ohne Netz), muss aber
+        // ausschließlich IPv4-Adressen ohne Loopback liefern, sortiert.
+        let adressen = lan_addresses();
+        assert!(adressen.len() <= 64, "unplausibel viele Adressen");
+        for adresse in &adressen {
+            let ip = adresse.parse::<std::net::Ipv4Addr>();
+            assert!(ip.is_ok(), "keine IPv4-Adresse: {adresse}");
+            assert!(!ip.unwrap().is_loopback(), "Loopback in LAN-Liste");
+        }
+        let mut sortiert = adressen.clone();
+        sortiert.sort();
+        assert_eq!(adressen, sortiert, "Reihenfolge ist nicht deterministisch");
     }
 }
