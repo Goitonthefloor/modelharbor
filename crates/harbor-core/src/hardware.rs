@@ -1,18 +1,33 @@
 //! hardware.rs — plattformübergreifende Hardware-Erkennung für ModelHarbor.
 //!
-//! Port von `electron/hardware.js`. Dieser Schritt enthält die reinen,
-//! seiteneffektfreien Helfer (Hersteller-/VRAM-/Integriert-Erkennung); die
-//! plattformspezifischen Sonden (`detectLinux`, `detectWindows`, `detectMac`)
-//! folgen im nächsten Schritt und bauen ausschließlich auf diesen Funktionen
-//! auf.
+//! Port von `electron/hardware.js`. Enthalten sind die reinen Helfer
+//! (Hersteller-/VRAM-/Integriert-Erkennung), die injizierbaren Sonden
+//! (`CommandRunner`, `FsProbe`, `OsProbe`), `detect_linux()`, `scan_hardware()`
+//! samt Modell-Budget und die Backend-Empfehlung.
+//!
+//! `node`/`electron` aus dem JS-Basisobjekt fehlen: das sind Versionen der
+//! Electron-Shell, keine Hardware.
+//!
+//! Noch nicht portiert (Folge-Slices): `recommendBackend`-Aufrufe aus der
+//! Electron-Schicht, `detectWindows` und `detectMac`. `detect()` liefert für
+//! diese Plattformen deshalb einen Fehler, den `scan_hardware` wie im Original
+//! in eine Notiz verwandelt.
+//!
+//! Abweichung mit Absicht: Notizen (`hw.*`) und Empfehlungsgründe werden als
+//! i18n-Schlüssel plus Parameter ausgegeben statt als fertiger Satz — der Kern
+//! kennt keine UI-Sprache. `ui/i18n.js` bleibt die eine Textquelle.
 //!
 //! Sicherheitsannahme wie im JS-Original: Die erkannten Werte sind nur
 //! Vorschläge für Backend-/Offload-Entscheidungen, keine Vertrauensgrenze —
 //! alles, was daraus in Dateipfade oder Prozessargumente fließt, muss weiter
 //! durch `crate::paths` laufen.
 
-use regex::Regex;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::Serialize;
 
 /// PCI-Herstellerkennungen, die auf einer GPU sitzen können.
 pub const GPU_VENDORS: &[(&str, &str)] = &[
@@ -542,7 +557,7 @@ impl HardwareSummary {
 ///
 /// `reason` ist ein i18n-Schlüssel (`reason.<plattform>.<variante>`), den die
 /// Oberfläche übersetzt — der Kern kennt keine Anzeigetexte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BackendCandidate {
     pub id: &'static str,
     pub reason: &'static str,
@@ -551,7 +566,7 @@ pub struct BackendCandidate {
 }
 
 /// Ergebnis von [`recommend_backend`]: die erste Wahl plus alle Alternativen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackendRecommendation {
     pub primary: &'static str,
     pub candidates: Vec<BackendCandidate>,
@@ -762,6 +777,1015 @@ pub fn recommend_backend(
         primary,
         candidates: unique,
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Injizierbare Sonden: Kommandos, Dateisystem, OS                     */
+/* ------------------------------------------------------------------ */
+
+/// Ergebnis von `run(cmd, args)` aus dem JS-Original.
+///
+/// `Some` ist ein erfolgreich beendeter Prozess samt stdout (auch leer),
+/// `None` jeder Fehlerfall: Startfehler, Exit ungleich 0, Timeout. stderr wird
+/// wie im Original verworfen — die Aufrufer prüfen nur Erfolg und Inhalt.
+pub trait CommandRunner {
+    fn run(&self, cmd: &str, args: &[&str]) -> Option<String>;
+}
+
+/// Kommandos mit den Grenzen von `execFile(..., { timeout: 6000, maxBuffer: 8 MiB })`.
+#[derive(Debug, Clone)]
+pub struct SystemCommandRunner {
+    timeout: Duration,
+    max_output: usize,
+}
+
+impl Default for SystemCommandRunner {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_millis(6000),
+            max_output: 8 * 1024 * 1024,
+        }
+    }
+}
+
+impl SystemCommandRunner {
+    /// Wie im Original: 6 s Frist je Aufruf, Ausgabe auf 8 MiB gekappt.
+    #[must_use]
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            ..Self::default()
+        }
+    }
+}
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+
+        // Eigener Leser-Thread: sonst blockiert der Kindprozess, sobald der
+        // Pipe-Puffer voll ist, und die Frist greift nie.
+        let max_output = self.max_output;
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = stdout.take(max_output as u64).read_to_end(&mut buf);
+            buf
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if started.elapsed() >= self.timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Der Leser-Thread bleibt losgelassen: ein Enkelprozess
+                        // (z. B. `sh -c sleep`) haelt die Pipe sonst noch offen
+                        // und `join` wuerde die Frist wieder aufheben.
+                        return None;
+                    }
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let out = reader.join().ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// Dateizugriff der Linux-Erkennung (`readFileSafe`, `readdirSync`,
+/// `realpathSync`). Fehler werden wie im Original verschluckt: `None` bzw. leere
+/// Liste statt Ausnahme.
+pub trait FsProbe {
+    /// Inhalt einer Datei, getrimmt (`readFileSafe`).
+    fn read_trimmed(&self, path: &str) -> Option<String>;
+    /// Einträge eines Ordners; unlesbare Ordner ergeben eine leere Liste.
+    fn read_dir(&self, path: &str) -> Vec<String>;
+    /// Aufgelöster Pfad (`fs.realpathSync`), `None` bei Fehlern.
+    fn realpath(&self, path: &str) -> Option<String>;
+}
+
+/// Reale Dateisonden.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemFs;
+
+impl FsProbe for SystemFs {
+    fn read_trimmed(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    fn read_dir(&self, path: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn realpath(&self, path: &str) -> Option<String> {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
+/// Betriebssystem-Werte, die `scanHardware()` im Original aus `process` und dem
+/// `os`-Modul zieht. Injizierbar, damit Tests keine reale Maschine brauchen.
+pub trait OsProbe {
+    /// `process.platform` (`linux`, `win32`, `darwin`, …).
+    fn platform(&self) -> String;
+    /// `process.arch` (`x64`, `arm64`, …).
+    fn arch(&self) -> String;
+    /// `os.release()`.
+    fn release(&self) -> String;
+    /// `os.type()` (`Linux`, `Darwin`, `Windows_NT`).
+    fn os_type(&self) -> String;
+    /// `os.cpus()` — ein Eintrag pro logischer CPU.
+    fn cpu_models(&self) -> Vec<String>;
+    /// `os.totalmem()`.
+    fn total_mem_bytes(&self) -> u64;
+    /// `os.freemem()`.
+    fn free_mem_bytes(&self) -> u64;
+}
+
+/// Werte des laufenden Systems. Auf Linux kommen sie aus `/proc/cpuinfo`,
+/// `/proc/meminfo` und `uname(2)`; andere Unix-Systeme fallen auf `sysconf(3)`
+/// zurück, Windows auf `wmic`.
+///
+/// `node`/`electron` aus dem JS-Basisblock fehlen bewusst: das sind Versionen
+/// der Electron-Shell, keine Hardware — die Shell liefert sie später selbst.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemOsProbe;
+
+impl OsProbe for SystemOsProbe {
+    fn platform(&self) -> String {
+        platform_name().to_string()
+    }
+
+    fn arch(&self) -> String {
+        arch_name().to_string()
+    }
+
+    fn release(&self) -> String {
+        if let Some((_, release, _)) = uname_triplet() {
+            return release;
+        }
+        #[cfg(windows)]
+        {
+            windows_release().unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
+        }
+    }
+
+    fn os_type(&self) -> String {
+        if let Some((sysname, _, _)) = uname_triplet() {
+            return sysname;
+        }
+        #[cfg(windows)]
+        {
+            "Windows_NT".to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
+        }
+    }
+
+    fn cpu_models(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let models = linux_cpu_models();
+            if !models.is_empty() {
+                return models;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(model) = cmd_stdout("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+                let count = cmd_stdout("sysctl", &["-n", "hw.logicalcpu"])
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
+                return vec![model.trim().to_string(); count.max(1)];
+            }
+        }
+        #[cfg(windows)]
+        {
+            let model = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+            let count = std::env::var("NUMBER_OF_PROCESSORS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            return vec![model; count.max(1)];
+        }
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        vec![String::new(); count]
+    }
+
+    fn total_mem_bytes(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(kb) = meminfo_kb("MemTotal") {
+                return kb * 1024;
+            }
+        }
+        #[cfg(unix)]
+        {
+            if let Some(bytes) = sysconf_bytes(libc::_SC_PHYS_PAGES) {
+                return bytes;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some((total, _)) = windows_meminfo() {
+                return total;
+            }
+        }
+        0
+    }
+
+    fn free_mem_bytes(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            // `MemFree` zählt nur unbelegte Seiten; `os.freemem()` liefert auf
+            // dieser Plattform den für Anwendungen verfügbaren Wert
+            // (MemAvailable, sonst MemFree).
+            if let Some(kb) = meminfo_kb("MemAvailable").or_else(|| meminfo_kb("MemFree")) {
+                return kb * 1024;
+            }
+        }
+        #[cfg(unix)]
+        {
+            if let Some(bytes) = sysconf_bytes(libc::_SC_AVPHYS_PAGES) {
+                return bytes;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some((_, free)) = windows_meminfo() {
+                return free;
+            }
+        }
+        0
+    }
+}
+
+/// `process.platform`-Namen für `std::env::consts::OS`.
+#[must_use]
+pub fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        "solaris" | "illumos" => "sunos",
+        other => other,
+    }
+}
+
+/// `process.arch`-Namen für `std::env::consts::ARCH`.
+#[must_use]
+pub fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+/// `sysname`, `release`, `machine` aus `uname(2)`.
+#[cfg(unix)]
+fn uname_triplet() -> Option<(String, String, String)> {
+    // SAFETY: `uname` füllt die Struktur vollständig, wenn es 0 zurückgibt.
+    let mut buf = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+    let ok = unsafe { libc::uname(buf.as_mut_ptr()) } == 0;
+    if !ok {
+        return None;
+    }
+    // SAFETY: siehe oben — die Struktur ist jetzt initialisiert.
+    let name = unsafe { buf.assume_init() };
+    fn field(raw: &[libc::c_char]) -> String {
+        let bytes: Vec<u8> = raw
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+    Some((
+        field(&name.sysname),
+        field(&name.release),
+        field(&name.machine),
+    ))
+}
+
+#[cfg(not(unix))]
+fn uname_triplet() -> Option<(String, String, String)> {
+    None
+}
+
+/// Ein Kommando starten und stdout holen (für die realen Sonden).
+#[allow(dead_code)]
+fn cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `model name`-Zeilen aus `/proc/cpuinfo` (eine je logischer CPU).
+#[cfg(target_os = "linux")]
+fn linux_cpu_models() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return Vec::new();
+    };
+    let mut models: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| is_model_name_field(key))
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if models.is_empty() {
+        // ARM-Kerne nennen das Feld "Model"/"Processor"/"Hardware" — einmal
+        // reicht, die Anzahl kommt aus `available_parallelism`.
+        for key in ["Model", "Processor", "Hardware"] {
+            if let Some(value) = text
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.trim() == key)
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                let count = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                models = vec![value; count];
+                break;
+            }
+        }
+    }
+    models
+}
+
+#[cfg(target_os = "linux")]
+fn is_model_name_field(key: &str) -> bool {
+    key.trim() == "model name"
+}
+
+/// Wert in kB aus `/proc/meminfo`.
+#[cfg(target_os = "linux")]
+fn meminfo_kb(key: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        let digits: String = rest
+            .trim()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        return digits.parse().ok();
+    }
+    None
+}
+
+/// Speichergröße über `sysconf(3)` (POSIX, ohne `/proc`).
+#[cfg(unix)]
+fn sysconf_bytes(pages: libc::c_int) -> Option<u64> {
+    // SAFETY: `sysconf` ist nebenwirkungsfrei und liefert -1 bei Fehlern.
+    let count = unsafe { libc::sysconf(pages) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if count <= 0 || page_size <= 0 {
+        return None;
+    }
+    Some(count as u64 * page_size as u64)
+}
+
+/// `os.release()` auf Windows: Build-Nummer aus `cmd /C ver`
+/// (`[Version 10.0.22631.4317]` -> `10.0.22631`).
+#[cfg(windows)]
+fn windows_release() -> Option<String> {
+    let out = cmd_stdout("cmd", &["/C", "ver"])?;
+    let version = out.split("[Version").nth(1)?.split(']').next()?.trim();
+    let mut parts = version.split('.');
+    let mut short = Vec::new();
+    for _ in 0..3 {
+        let Some(part) = parts.next() else { break };
+        short.push(part);
+    }
+    if short.is_empty() {
+        return None;
+    }
+    Some(short.join("."))
+}
+
+/// Gesamt- und freier Speicher über `wmic` (Werte in kB).
+#[cfg(windows)]
+fn windows_meminfo() -> Option<(u64, u64)> {
+    let out = cmd_stdout(
+        "wmic",
+        &[
+            "OS",
+            "get",
+            "TotalVisibleMemorySize,FreePhysicalMemory",
+            "/format:list",
+        ],
+    )?;
+    let mut total = None;
+    let mut free = None;
+    for line in out.lines() {
+        if let Some(value) = line.strip_prefix("TotalVisibleMemorySize=") {
+            total = value.trim().parse::<u64>().ok().map(|kb| kb * 1024);
+        }
+        if let Some(value) = line.strip_prefix("FreePhysicalMemory=") {
+            free = value.trim().parse::<u64>().ok().map(|kb| kb * 1024);
+        }
+    }
+    Some((total?, free?))
+}
+
+/* ------------------------------------------------------------------ */
+/* Erkennungsergebnis                                                  */
+/* ------------------------------------------------------------------ */
+
+/// Ein Hinweis aus der Erkennung.
+///
+/// Das Original liefert hier bereits übersetzten Text (`i18n.t(...)`). Der
+/// Rust-Kern kennt keine UI-Sprache und gibt deshalb den i18n-Schlüssel samt
+/// Parametern weiter — dieselbe Entscheidung wie bei
+/// [`BackendCandidate::reason`]. Klartext-Hinweise (fehlgeschlagene Erkennung)
+/// bleiben einfache Strings, damit das JSON dort unverändert ist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HardwareNote {
+    /// `hw.*`-Schlüssel aus `ui/i18n.js` plus Interpolationswerte.
+    Key {
+        key: &'static str,
+        params: Vec<(&'static str, String)>,
+    },
+    /// Fertig formulierter Text.
+    Text(String),
+}
+
+impl HardwareNote {
+    #[must_use]
+    pub fn key(key: &'static str, params: Vec<(&'static str, String)>) -> Self {
+        Self::Key { key, params }
+    }
+
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+impl serde::Serialize for HardwareNote {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::Key { key, params } => {
+                let map: BTreeMap<&str, &str> =
+                    params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let mut out = serializer.serialize_map(Some(2))?;
+                out.serialize_entry("key", key)?;
+                out.serialize_entry("params", &map)?;
+                out.end()
+            }
+        }
+    }
+}
+
+/// Eine erkannte GPU.
+///
+/// Feldnamen wie im Original; `vramGB`/`vramLabel` werden erst beim Zusammenbau
+/// in [`scan_hardware`] gefüllt und sind bei der reinen Erkennung `None`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuInfo {
+    pub vendor: String,
+    pub name: String,
+    pub vram_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_free_bytes: Option<u64>,
+    pub driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_cap: Option<String>,
+    pub source: String,
+    pub discrete: bool,
+    pub backends: Vec<String>,
+    #[serde(rename = "vramGB", serialize_with = "opt_number")]
+    pub vram_gb: Option<f64>,
+    pub vram_label: Option<String>,
+}
+
+/// Eine erkannte NPU.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NpuInfo {
+    pub vendor: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub pci_id: Option<String>,
+    pub usable_by: String,
+}
+
+/// Ergebnis einer Plattform-Erkennung (`detectLinux`/`detectWindows`/`detectMac`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedInfo {
+    pub gpus: Vec<GpuInfo>,
+    pub npus: Vec<NpuInfo>,
+    pub notes: Vec<HardwareNote>,
+    pub has_rocm: bool,
+    pub vulkan_devices: Vec<String>,
+    pub has_npu: bool,
+}
+
+/// Ergebnis von [`scan_hardware`] — das flache Objekt, das `scanHardware()`
+/// zurückgibt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareScan {
+    pub platform: String,
+    pub arch: String,
+    pub os_version: String,
+    pub os_name: String,
+    pub cpu_model: String,
+    pub cpu_cores: usize,
+    pub total_mem_bytes: u64,
+    pub free_mem_bytes: u64,
+    pub gpus: Vec<GpuInfo>,
+    pub npus: Vec<NpuInfo>,
+    pub notes: Vec<HardwareNote>,
+    pub has_rocm: bool,
+    pub vulkan_devices: Vec<String>,
+    pub has_npu: bool,
+    #[serde(rename = "totalMemGB", serialize_with = "number")]
+    pub total_mem_gb: f64,
+    #[serde(rename = "freeMemGB", serialize_with = "number")]
+    pub free_mem_gb: f64,
+    pub recommendation: BackendRecommendation,
+    #[serde(rename = "modelBudgetGB", serialize_with = "number")]
+    pub model_budget_gb: f64,
+    pub model_budget_source: String,
+}
+
+/// Serialisiert Zahlen wie `JSON.stringify`: `24.0` wird `24`, nicht `24.0`.
+fn number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < 9.007_199_254_740_992e15 {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
+}
+
+fn opt_number<S: serde::Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => number(v, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Fehler der Plattform-Erkennung.
+///
+/// `win32`/`darwin` sind noch nicht portiert (`detectWindows`/`detectMac`
+/// folgen im nächsten Slice); das Original kennt diesen Fall nicht, weil es
+/// dort alle drei Plattformen gibt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectError {
+    UnsupportedPlatform(String),
+}
+
+impl DetectError {
+    /// Text, der wie im Original hinter „Hardware-Erkennung teilweise
+    /// fehlgeschlagen: “ steht.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnsupportedPlatform(platform) => {
+                format!("{platform} wird noch nicht unterstützt (Folgeslice)")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DetectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for DetectError {}
+
+/* ------------------------------------------------------------------ */
+/* Linux-Erkennung                                                     */
+/* ------------------------------------------------------------------ */
+
+regex_static!(
+    lspci_line_re,
+    r"(?i)^([0-9a-f:.]+)\s+(VGA compatible controller|3D controller|Display controller|Processing accelerators?)\s*(?:\[[0-9a-f]+\])?:\s*(.+?)\s*\[([0-9a-f]{4}):([0-9a-f]{4})\]"
+);
+regex_static!(vulkan_device_re, r"deviceName\s*=\s*(.+)$");
+regex_static!(device_only_re, r"(?i)^device$");
+regex_static!(drm_card_re, r"^card\d+$");
+
+const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn round_tenth(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn bytes_to_gb(bytes: u64) -> f64 {
+    round_tenth(bytes as f64 / BYTES_PER_GB)
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+/// Megabytes in Bytes (`Math.round(mb * 1024 * 1024)`).
+fn mb_to_bytes(megabytes: Option<f64>) -> Option<u64> {
+    megabytes.map(|mb| (mb * 1024.0 * 1024.0).round().max(0.0) as u64)
+}
+
+/// `parseInt(s, 10)`: führende Ziffern, sonst `None`.
+///
+/// `NaN` im Original wird hier zu `None`, weil ein unbrauchbarer sysfs-Wert
+/// sonst als VRAM durchginge (`NaN` ist in JS falsy — das Ergebnis bleibt
+/// gleich, nur explizit).
+fn parse_int_prefix(s: &str) -> Option<u64> {
+    let digits: String = s.trim().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// GPU mit dem größten VRAM; bei Gleichstand gewinnt der erste Eintrag
+/// (`sort` ist stabil, `[0]` ist der erste Treffer).
+fn largest_by_vram<'a, I: Iterator<Item = &'a GpuInfo>>(mut iter: I) -> Option<&'a GpuInfo> {
+    let mut best: Option<&GpuInfo> = None;
+    for gpu in iter.by_ref() {
+        let bigger = best.is_none_or(|current: &GpuInfo| {
+            gpu.vram_bytes.unwrap_or(0) > current.vram_bytes.unwrap_or(0)
+        });
+        if bigger {
+            best = Some(gpu);
+        }
+    }
+    best
+}
+
+/// 1:1-Port von `detectLinux()` aus `electron/hardware.js`.
+#[must_use]
+pub fn detect_linux(cmd: &dyn CommandRunner, fs: &dyn FsProbe) -> DetectedInfo {
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    let mut npus: Vec<NpuInfo> = Vec::new();
+    let mut notes: Vec<HardwareNote> = Vec::new();
+
+    // NVIDIA via nvidia-smi (Treiber-Info inkl. VRAM)
+    let smi = cmd.run(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
+            "--format=csv,noheader,nounits",
+        ],
+    );
+    let mut nvidia_names: HashSet<String> = HashSet::new();
+    if let Some(out) = smi.filter(|out| !out.trim().is_empty()) {
+        for line in out.trim().split('\n') {
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            if parts.first().copied().unwrap_or("").is_empty() {
+                continue;
+            }
+            let name = parts[0].to_string();
+            let vram_mb = parse_number(parts.get(1).copied());
+            let free_mb = parse_number(parts.get(2).copied());
+            nvidia_names.insert(name.to_lowercase());
+            gpus.push(GpuInfo {
+                vendor: "NVIDIA".to_string(),
+                name,
+                vram_bytes: mb_to_bytes(vram_mb),
+                vram_free_bytes: mb_to_bytes(free_mb),
+                driver: non_empty(parts.get(3).copied()),
+                compute_cap: non_empty(parts.get(4).copied()),
+                source: "nvidia-smi".to_string(),
+                discrete: true,
+                backends: vec!["cuda".to_string(), "vulkan".to_string()],
+                vram_gb: None,
+                vram_label: None,
+            });
+        }
+    }
+
+    // lspci: alle Display-/3D-/Accelerator-Geräte
+    if let Some(out) = cmd.run("lspci", &["-nn"]) {
+        for line in out.split('\n') {
+            let Some(caps) = lspci_line_re().captures(line) else {
+                continue;
+            };
+            let address = caps[1].to_string();
+            let class_name = caps[2].to_string();
+            let desc = caps[3].trim().to_string();
+            let vendor_id = caps[4].to_string();
+            let device_id = caps[5].to_string();
+            let vendor = vendor_from_pci_id(Some(&vendor_id));
+            let is_accel = class_name.to_lowercase().contains("accelerator");
+
+            if is_accel {
+                npus.push(NpuInfo {
+                    vendor: vendor.unwrap_or("Unbekannt").to_string(),
+                    name: desc,
+                    status: None,
+                    pci_id: Some(format!("{vendor_id}:{device_id}")),
+                    usable_by: match vendor {
+                        Some("Intel") => "openvino",
+                        Some("AMD") => "ryzenai",
+                        _ => "info",
+                    }
+                    .to_string(),
+                });
+                continue;
+            }
+
+            let desc_lower = desc.to_lowercase();
+            let known_nvidia = nvidia_names.iter().any(|name| {
+                let first = name.split(' ').next().unwrap_or("");
+                !first.is_empty() && desc_lower.contains(first)
+            });
+            if vendor == Some("NVIDIA") && known_nvidia {
+                continue;
+            }
+            if gpus.iter().any(|gpu| gpu.name == desc) {
+                continue;
+            }
+            // Virtuelle Grafikkarten (VM) sind keine nutzbare GPU-Beschleunigung
+            let virtual_vendor = matches!(vendor, Some("QEMU" | "VMware" | "VirtIO" | "Microsoft"));
+            if virtual_vendor || device_only_re().is_match(&desc) {
+                notes.push(HardwareNote::key(
+                    "hw.note.virtualGpu",
+                    vec![("name", desc)],
+                ));
+                continue;
+            }
+
+            // VRAM aus sysfs (amdgpu). Die Karte muss zur PCI-Adresse passen:
+            // über den Vendor allein bekommt eine dGPU den VRAM der iGPU
+            // (gleicher Vendor, z. B. APU + Radeon-Karte) — das verfälscht das
+            // Modell-Budget.
+            let mut vram_bytes: Option<u64> = None;
+            let cards: Vec<String> = fs
+                .read_dir("/sys/class/drm")
+                .into_iter()
+                .filter(|card| drm_card_re().is_match(card))
+                .collect();
+            for card in cards {
+                let device_path = format!("/sys/class/drm/{card}/device");
+                let Some(dev_path) = fs.realpath(&device_path) else {
+                    continue;
+                };
+                if !pci_address_matches(Some(&dev_path), Some(&address)) {
+                    continue;
+                }
+                if let Some(total) = fs.read_trimmed(&format!("{device_path}/mem_info_vram_total"))
+                {
+                    if !total.is_empty() {
+                        vram_bytes = parse_int_prefix(&total);
+                    }
+                }
+                break;
+            }
+
+            if vendor == Some("NVIDIA") && !nvidia_names.is_empty() {
+                continue;
+            }
+            gpus.push(GpuInfo {
+                vendor: vendor.unwrap_or("Unbekannt").to_string(),
+                name: desc.clone(),
+                vram_bytes,
+                vram_free_bytes: None,
+                driver: None,
+                compute_cap: None,
+                source: "lspci".to_string(),
+                discrete: !is_integrated_for(vendor, &desc),
+                backends: match vendor {
+                    Some("AMD") => vec!["rocm", "vulkan"],
+                    Some("Intel") => vec!["vulkan", "sycl", "openvino"],
+                    _ => vec!["vulkan"],
+                }
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                vram_gb: None,
+                vram_label: None,
+            });
+        }
+    }
+
+    // ROCm-Verfügbarkeit
+    let has_rocm_runtime = cmd.run("rocminfo", &[]).is_some_and(|out| !out.is_empty());
+    let has_rocm_smi = cmd.run("rocm-smi", &["--showproductname"]).is_some();
+
+    // Vulkan
+    let mut vulkan_devices: Vec<String> = Vec::new();
+    if let Some(out) = cmd.run("vulkaninfo", &["--summary"]) {
+        for line in out.split('\n') {
+            if let Some(caps) = vulkan_device_re().captures(line) {
+                vulkan_devices.push(caps[1].trim().to_string());
+            }
+        }
+    }
+
+    // NPU: /dev/accel
+    let accel = fs.read_dir("/dev/accel");
+    if !accel.is_empty() {
+        notes.push(HardwareNote::key(
+            "hw.note.accelDevice",
+            vec![("list", accel.join(", "))],
+        ));
+    }
+
+    let has_npu = !npus.is_empty() || !accel.is_empty();
+
+    DetectedInfo {
+        gpus,
+        npus,
+        notes,
+        has_rocm: has_rocm_runtime || has_rocm_smi,
+        vulkan_devices,
+        has_npu,
+    }
+}
+
+/// Plattform-Erkennung; `win32`/`darwin` folgen im nächsten Slice.
+fn detect(
+    cmd: &dyn CommandRunner,
+    fs: &dyn FsProbe,
+    platform: &str,
+) -> Result<DetectedInfo, DetectError> {
+    match platform {
+        "linux" => Ok(detect_linux(cmd, fs)),
+        other => Err(DetectError::UnsupportedPlatform(other.to_string())),
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Zusammenbau + Budget                                                */
+/* ------------------------------------------------------------------ */
+
+/// 1:1-Port von `scanHardware()`: Basisblock, Erkennung, Rundung,
+/// Backend-Empfehlung und das Modell-Budget.
+///
+/// Das Budget ist der Kern: nur eine **diskrete** GPU mit VRAM zählt; eine
+/// integrierte GPU hat ausschließlich geteiltes System-RAM, ihr kleiner
+/// VRAM-Anteil würde das Budget sonst zu klein rechnen.
+#[must_use]
+pub fn scan_hardware(cmd: &dyn CommandRunner, fs: &dyn FsProbe, os: &dyn OsProbe) -> HardwareScan {
+    let platform = os.platform();
+    let arch = os.arch();
+    let release = os.release();
+    let os_type = os.os_type();
+    let os_name = match platform.as_str() {
+        "win32" => format!("Windows {release}"),
+        "darwin" => format!("macOS {release}"),
+        _ => format!("{os_type} {release}"),
+    };
+    let cpu_models = os.cpu_models();
+    let cpu_model = cpu_models
+        .iter()
+        .find(|model| !model.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "Unbekannte CPU".to_string());
+    let cpu_cores = cpu_models.len();
+    let total_mem_bytes = os.total_mem_bytes();
+    let free_mem_bytes = os.free_mem_bytes();
+
+    let detected = match detect(cmd, fs, &platform) {
+        Ok(detected) => detected,
+        Err(err) => DetectedInfo {
+            gpus: Vec::new(),
+            npus: Vec::new(),
+            notes: vec![HardwareNote::text(format!(
+                "Hardware-Erkennung teilweise fehlgeschlagen: {}",
+                err.message()
+            ))],
+            has_rocm: false,
+            vulkan_devices: Vec::new(),
+            has_npu: false,
+        },
+    };
+
+    let mut scan = HardwareScan {
+        platform: platform.clone(),
+        arch: arch.clone(),
+        os_version: release,
+        os_name,
+        cpu_model,
+        cpu_cores,
+        total_mem_bytes,
+        free_mem_bytes,
+        gpus: detected.gpus,
+        npus: detected.npus,
+        notes: detected.notes,
+        has_rocm: detected.has_rocm,
+        vulkan_devices: detected.vulkan_devices,
+        has_npu: detected.has_npu,
+        total_mem_gb: bytes_to_gb(total_mem_bytes),
+        free_mem_gb: bytes_to_gb(free_mem_bytes),
+        recommendation: BackendRecommendation {
+            primary: "",
+            candidates: Vec::new(),
+        },
+        model_budget_gb: 0.0,
+        model_budget_source: String::new(),
+    };
+
+    for gpu in &mut scan.gpus {
+        gpu.vram_gb = gpu.vram_bytes.filter(|bytes| *bytes != 0).map(bytes_to_gb);
+        gpu.vram_label = gpu
+            .vram_bytes
+            .filter(|bytes| *bytes != 0)
+            .and_then(|bytes| format_bytes(Some(bytes as f64)));
+    }
+
+    let summary = HardwareSummary {
+        gpu_vendors: scan.gpus.iter().map(|gpu| gpu.vendor.clone()).collect(),
+        npu_vendors: scan.npus.iter().map(|npu| npu.vendor.clone()).collect(),
+        has_rocm: scan.has_rocm,
+    };
+    scan.recommendation = recommend_backend(&summary, &platform, &arch);
+
+    // Realistisches Modell-Budget in GB
+    let discrete_gpu = largest_by_vram(
+        scan.gpus
+            .iter()
+            .filter(|gpu| gpu.discrete && gpu.vram_bytes.is_some_and(|bytes| bytes != 0)),
+    );
+    let any_gpu = largest_by_vram(
+        scan.gpus
+            .iter()
+            .filter(|gpu| gpu.vram_bytes.is_some_and(|bytes| bytes != 0)),
+    );
+    let ram_budget = round_tenth((total_mem_bytes as f64 / BYTES_PER_GB) * 0.55);
+    if let Some(gpu) = discrete_gpu {
+        scan.model_budget_gb = gpu.vram_bytes.map_or(0.0, bytes_to_gb);
+        scan.model_budget_source = format!("VRAM: {}", gpu.name);
+    } else if scan.gpus.iter().any(|gpu| !gpu.discrete) {
+        // iGPU-only-System: VRAM ist geteilter Speicher -> RAM-Budget mit
+        // klarem Hinweis
+        scan.model_budget_gb = ram_budget;
+        scan.model_budget_source = "RAM (integrierte GPU, geteilter Speicher)".to_string();
+    } else if let Some(gpu) = any_gpu {
+        scan.model_budget_gb = gpu.vram_bytes.map_or(0.0, bytes_to_gb);
+        scan.model_budget_source = format!("VRAM: {}", gpu.name);
+    } else {
+        scan.model_budget_gb = ram_budget;
+        scan.model_budget_source = "RAM (kein VRAM erkannt)".to_string();
+    }
+
+    scan
+}
+
+/// Erkennung auf dem laufenden System (reale Sonden).
+#[must_use]
+pub fn scan_hardware_on_this_host() -> HardwareScan {
+    scan_hardware(&SystemCommandRunner::default(), &SystemFs, &SystemOsProbe)
 }
 
 #[cfg(test)]
@@ -1156,5 +2180,519 @@ mod tests {
         );
         assert_eq!(pick_registry_vram("", &doppelt), None);
         assert_eq!(pick_registry_vram("   ", &doppelt), None);
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    const SMI_RTX_4090: &str = "NVIDIA GeForce RTX 4090, 24564, 24000, 550.54.14, 8.9";
+
+    const LSPCI_APU_UND_DGPU: &str = "0c:00.0 VGA compatible controller [0300]: \
+Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c1)\n\
+03:00.0 VGA compatible controller [0300]: \
+Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT] [1002:744c] (rev c8)";
+
+    const LSPCI_RTX_4090: &str = "01:00.0 VGA compatible controller [0300]: \
+NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
+
+    /* --------------------------- Test-Doubles --------------------------- */
+
+    /// Kommandoausgaben je Kommandozeile; fehlende Einträge sind „nicht
+    /// installiert“ (`None`).
+    struct FakeCommands {
+        answers: Vec<(String, Option<String>)>,
+    }
+
+    impl FakeCommands {
+        fn new(answers: &[(&str, Option<&str>)]) -> Self {
+            Self {
+                answers: answers
+                    .iter()
+                    .map(|(key, out)| ((*key).to_string(), out.map(str::to_string)))
+                    .collect(),
+            }
+        }
+    }
+
+    impl CommandRunner for FakeCommands {
+        fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+            let full = if args.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("{cmd} {}", args.join(" "))
+            };
+            self.answers
+                .iter()
+                .find(|(key, _)| *key == cmd || *key == full)
+                .and_then(|(_, out)| out.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeFs {
+        files: HashMap<String, String>,
+        dirs: HashMap<String, Vec<String>>,
+        links: HashMap<String, String>,
+    }
+
+    impl FakeFs {
+        fn file(mut self, path: &str, content: &str) -> Self {
+            self.files.insert(path.to_string(), content.to_string());
+            self
+        }
+
+        fn dir(mut self, path: &str, entries: &[&str]) -> Self {
+            self.dirs.insert(
+                path.to_string(),
+                entries.iter().map(|e| (*e).to_string()).collect(),
+            );
+            self
+        }
+
+        fn link(mut self, path: &str, target: &str) -> Self {
+            self.links.insert(path.to_string(), target.to_string());
+            self
+        }
+    }
+
+    impl FsProbe for FakeFs {
+        fn read_trimmed(&self, path: &str) -> Option<String> {
+            self.files.get(path).map(|s| s.trim().to_string())
+        }
+
+        fn read_dir(&self, path: &str) -> Vec<String> {
+            self.dirs.get(path).cloned().unwrap_or_default()
+        }
+
+        fn realpath(&self, path: &str) -> Option<String> {
+            self.links.get(path).cloned()
+        }
+    }
+
+    /// APU (iGPU, `0c:00.0`) plus diskrete Radeon (`03:00.0`) — derselbe
+    /// Vendor, damit ein Vendor-Vergleich die Karten verwechseln würde.
+    fn apu_plus_dgpu() -> FakeFs {
+        FakeFs::default()
+            .dir(
+                "/sys/class/drm",
+                &["card0", "card1", "card0-DP-1", "renderD128"],
+            )
+            .link(
+                "/sys/class/drm/card0/device",
+                "/sys/devices/pci0000:00/0000:0c:00.0",
+            )
+            .link(
+                "/sys/class/drm/card1/device",
+                "/sys/devices/pci0000:00/0000:00:03.1/0000:03:00.0",
+            )
+            .file(
+                "/sys/class/drm/card0/device/mem_info_vram_total",
+                "1073741824",
+            )
+            .file(
+                "/sys/class/drm/card1/device/mem_info_vram_total",
+                "21474836480",
+            )
+    }
+
+    struct FakeOs {
+        platform: String,
+        arch: String,
+        release: String,
+        os_type: String,
+        cpus: Vec<String>,
+        total: u64,
+        free: u64,
+    }
+
+    impl FakeOs {
+        fn linux(total: u64, free: u64) -> Self {
+            Self {
+                platform: "linux".to_string(),
+                arch: "x64".to_string(),
+                release: "6.8.0-155-generic".to_string(),
+                os_type: "Linux".to_string(),
+                cpus: vec!["AMD Ryzen 7 7800X3D 8-Core Processor".to_string(); 16],
+                total,
+                free,
+            }
+        }
+
+        fn platform(mut self, platform: &str, os_type: &str) -> Self {
+            self.platform = platform.to_string();
+            self.os_type = os_type.to_string();
+            self
+        }
+    }
+
+    impl OsProbe for FakeOs {
+        fn platform(&self) -> String {
+            self.platform.clone()
+        }
+        fn arch(&self) -> String {
+            self.arch.clone()
+        }
+        fn release(&self) -> String {
+            self.release.clone()
+        }
+        fn os_type(&self) -> String {
+            self.os_type.clone()
+        }
+        fn cpu_models(&self) -> Vec<String> {
+            self.cpus.clone()
+        }
+        fn total_mem_bytes(&self) -> u64 {
+            self.total
+        }
+        fn free_mem_bytes(&self) -> u64 {
+            self.free
+        }
+    }
+
+    /* --------------------------- detect_linux --------------------------- */
+
+    #[test]
+    fn linux_erkennt_nvidia_aus_smi_und_ueberspringt_das_lspci_duplikat() {
+        let cmd = FakeCommands::new(&[
+            ("nvidia-smi", Some(SMI_RTX_4090)),
+            ("lspci", Some(LSPCI_RTX_4090)),
+        ]);
+        let detected = detect_linux(&cmd, &FakeFs::default());
+
+        assert_eq!(detected.gpus.len(), 1, "lspci-Duplikat wird verworfen");
+        let gpu = &detected.gpus[0];
+        assert_eq!(gpu.vendor, "NVIDIA");
+        assert_eq!(gpu.name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(gpu.vram_bytes, Some(24_564 * 1024 * 1024));
+        assert_eq!(gpu.vram_free_bytes, Some(24_000 * 1024 * 1024));
+        assert_eq!(gpu.driver.as_deref(), Some("550.54.14"));
+        assert_eq!(gpu.compute_cap.as_deref(), Some("8.9"));
+        assert_eq!(gpu.source, "nvidia-smi");
+        assert!(gpu.discrete);
+        assert_eq!(gpu.backends, vec!["cuda".to_string(), "vulkan".to_string()]);
+    }
+
+    #[test]
+    fn detect_linux_ordnet_sysfs_vram_ueber_die_pci_adresse_zu() {
+        let commands = FakeCommands::new(&[("lspci", Some(LSPCI_APU_UND_DGPU))]);
+        let detected = detect_linux(&commands, &apu_plus_dgpu());
+
+        assert_eq!(detected.gpus.len(), 2);
+        let apu = &detected.gpus[0];
+        assert_eq!(apu.vendor, "AMD");
+        assert!(!apu.discrete, "Radeon 780M ist eine APU");
+        assert_eq!(apu.vram_bytes, Some(GB), "iGPU bekommt den VRAM von card0");
+        let dgpu = &detected.gpus[1];
+        assert!(dgpu.name.contains("Radeon RX 7900 XT"));
+        assert!(dgpu.discrete);
+        assert_eq!(
+            dgpu.vram_bytes,
+            Some(20 * GB),
+            "dGPU bekommt nicht den VRAM der iGPU"
+        );
+    }
+
+    #[test]
+    fn linux_meldet_virtuelle_gpukarten_als_notiz_mit_schluessel() {
+        let line = "0b:00.0 VGA compatible controller [0300]: \
+VMware SVGA II Adapter [15ad:0405]";
+        let commands = FakeCommands::new(&[("lspci", Some(line))]);
+        let detected = detect_linux(&commands, &FakeFs::default());
+
+        assert!(detected.gpus.is_empty(), "VM-Grafik ist keine nutzbare GPU");
+        assert_eq!(
+            detected.notes,
+            vec![HardwareNote::key(
+                "hw.note.virtualGpu",
+                vec![("name", "VMware SVGA II Adapter".to_string())]
+            )]
+        );
+    }
+
+    #[test]
+    fn linux_erkennt_npu_ueber_die_accelerator_klasse() {
+        let line = "00:0b.0 Processing accelerators [1200]: \
+Intel Corporation Meteor Lake NPU [8086:7d1d]";
+        let commands = FakeCommands::new(&[("lspci", Some(line))]);
+        let detected = detect_linux(&commands, &FakeFs::default());
+
+        assert!(detected.gpus.is_empty());
+        assert_eq!(detected.npus.len(), 1);
+        let npu = &detected.npus[0];
+        assert_eq!(npu.vendor, "Intel");
+        assert_eq!(npu.name, "Intel Corporation Meteor Lake NPU");
+        assert_eq!(npu.pci_id.as_deref(), Some("8086:7d1d"));
+        assert_eq!(npu.usable_by, "openvino");
+        assert!(npu.status.is_none(), "Linux-NPUs tragen keinen Status");
+        assert!(detected.has_npu);
+    }
+
+    #[test]
+    fn linux_meldet_accel_devices_als_npu_hinweis() {
+        let fs = FakeFs::default().dir("/dev/accel", &["accel0", "accel1"]);
+        let detected = detect_linux(&FakeCommands::new(&[]), &fs);
+
+        assert!(detected.npus.is_empty());
+        assert!(detected.has_npu, "/dev/accel genügt für hasNpu");
+        assert_eq!(
+            detected.notes,
+            vec![HardwareNote::key(
+                "hw.note.accelDevice",
+                vec![("list", "accel0, accel1".to_string())]
+            )]
+        );
+    }
+
+    #[test]
+    fn linux_erkennt_rocm_und_vulkan_geraete() {
+        let vulkan = "==========\nVULKANINFO\n==========\n\n\
+GPU0:\n\tdeviceName        = AMD Radeon RX 7900 XT (RADV NAVI31)\n";
+        let commands = FakeCommands::new(&[
+            ("rocminfo", Some("ROCk module is loaded\n")),
+            ("vulkaninfo", Some(vulkan)),
+        ]);
+        let detected = detect_linux(&commands, &FakeFs::default());
+
+        assert!(detected.has_rocm);
+        assert_eq!(
+            detected.vulkan_devices,
+            vec!["AMD Radeon RX 7900 XT (RADV NAVI31)".to_string()]
+        );
+    }
+
+    #[test]
+    fn linux_rocm_smi_mit_exit_null_zaehlt_als_rocm() {
+        // rocminfo fehlt, rocm-smi liefert leere Ausgabe: `ok` ist wahr,
+        // aber `rocminfo` ohne Ausgabe zählt nicht als Runtime.
+        let commands = FakeCommands::new(&[("rocminfo", Some("")), ("rocm-smi", Some(""))]);
+        let detected = detect_linux(&commands, &FakeFs::default());
+        assert!(detected.has_rocm, "rocm-smi mit Exit 0 genügt");
+    }
+
+    /* ------------------------ scan_hardware + Budget ------------------------ */
+
+    fn scan_with(answers: &[(&str, Option<&str>)], fs: &FakeFs, total_mem: u64) -> HardwareScan {
+        scan_hardware(
+            &FakeCommands::new(answers),
+            fs,
+            &FakeOs::linux(total_mem, 3_500_000_000),
+        )
+    }
+
+    #[test]
+    fn budget_mit_diskreter_gpu_nutzt_deren_vram() {
+        let scan = scan_with(
+            &[("lspci", Some(LSPCI_APU_UND_DGPU))],
+            &apu_plus_dgpu(),
+            16 * GB,
+        );
+
+        assert_eq!(scan.gpus.len(), 2);
+        assert_eq!(scan.model_budget_gb, 20.0);
+        assert_eq!(
+            scan.model_budget_source,
+            "VRAM: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT]"
+        );
+        assert_eq!(scan.recommendation.primary, "linux-vulkan");
+    }
+
+    #[test]
+    fn budget_mit_der_groessten_diskreten_karte() {
+        // Zwei diskrete Karten: die mit mehr VRAM gewinnt (sort[0] im Original).
+        let lspci = "01:00.0 VGA compatible controller [0300]: \
+NVIDIA Corporation GA104 [GeForce RTX 3070 Ti] [10de:2482] (rev a1)\n\
+02:00.0 VGA compatible controller [0300]: \
+NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
+        let fs = FakeFs::default()
+            .dir("/sys/class/drm", &["card0", "card1"])
+            .link("/sys/class/drm/card0/device", "/sys/devices/0000:01:00.0")
+            .link("/sys/class/drm/card1/device", "/sys/devices/0000:02:00.0")
+            .file(
+                "/sys/class/drm/card0/device/mem_info_vram_total",
+                "8589934592",
+            )
+            .file(
+                "/sys/class/drm/card1/device/mem_info_vram_total",
+                "25769803776",
+            );
+        let scan = scan_hardware(
+            &FakeCommands::new(&[("lspci", Some(lspci))]),
+            &fs,
+            &FakeOs::linux(32 * GB, GB),
+        );
+
+        assert_eq!(scan.model_budget_gb, 24.0);
+        assert_eq!(
+            scan.model_budget_source,
+            "VRAM: NVIDIA Corporation AD102 [GeForce RTX 4090]"
+        );
+    }
+
+    #[test]
+    fn budget_nutzt_bei_nur_igpu_55_prozent_des_rams() {
+        let lspci = "0c:00.0 VGA compatible controller [0300]: \
+Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c1)";
+        let scan = scan_with(&[("lspci", Some(lspci))], &apu_plus_dgpu(), 16 * GB);
+
+        assert_eq!(scan.gpus.len(), 1, "nur die APU ist im Fixture");
+        assert_eq!(scan.model_budget_gb, 8.8);
+        assert_eq!(
+            scan.model_budget_source,
+            "RAM (integrierte GPU, geteilter Speicher)"
+        );
+    }
+
+    #[test]
+    fn budget_ohne_vram_und_ohne_igpu_nutzt_ram_anteil() {
+        // Diskrete NVIDIA ohne nvidia-smi und ohne sysfs: kein VRAM bekannt.
+        let scan = scan_with(
+            &[("lspci", Some(LSPCI_RTX_4090))],
+            &FakeFs::default(),
+            23_160_000_000,
+        );
+
+        assert_eq!(scan.gpus.len(), 1);
+        assert!(scan.gpus[0].discrete);
+        assert_eq!(scan.gpus[0].vram_bytes, None);
+        assert_eq!(
+            scan.model_budget_gb, 11.9,
+            "21.57 GB * 0.55 = 11.86 -> 11.9"
+        );
+        assert_eq!(scan.model_budget_source, "RAM (kein VRAM erkannt)");
+        assert_eq!(scan.recommendation.primary, "linux-cuda-12.8");
+    }
+
+    #[test]
+    fn budget_ohne_gpu_nutzt_ram_anteil_und_cpu_empfehlung() {
+        let scan = scan_with(&[("lspci", Some(""))], &FakeFs::default(), 16 * GB);
+
+        assert!(scan.gpus.is_empty());
+        assert_eq!(scan.model_budget_gb, 8.8);
+        assert_eq!(scan.model_budget_source, "RAM (kein VRAM erkannt)");
+        assert_eq!(scan.recommendation.primary, "linux-cpu");
+    }
+
+    #[test]
+    fn scan_rundet_auf_zehn_gb_und_fuellt_vram_felder() {
+        let commands = &[
+            ("nvidia-smi", Some(SMI_RTX_4090)),
+            ("lspci", Some(LSPCI_RTX_4090)),
+        ];
+        let scan = scan_with(commands, &FakeFs::default(), 23_160_000_000);
+
+        assert_eq!(scan.total_mem_gb, 21.6);
+        assert_eq!(scan.free_mem_gb, 3.3);
+        assert_eq!(scan.gpus[0].vram_gb, Some(24.0));
+        assert_eq!(scan.gpus[0].vram_label.as_deref(), Some("24.0 GB"));
+        assert_eq!(scan.model_budget_gb, 24.0);
+        assert_eq!(scan.cpu_cores, 16);
+        assert_eq!(scan.cpu_model, "AMD Ryzen 7 7800X3D 8-Core Processor");
+    }
+
+    #[test]
+    fn scan_erzeugt_notiz_wenn_die_erkennung_nicht_unterstuetzt_ist() {
+        for (platform, os_type) in [("win32", "Windows_NT"), ("darwin", "Darwin")] {
+            let scan = scan_hardware(
+                &FakeCommands::new(&[]),
+                &FakeFs::default(),
+                &FakeOs::linux(16 * GB, GB).platform(platform, os_type),
+            );
+
+            assert!(scan.gpus.is_empty());
+            assert_eq!(scan.notes.len(), 1);
+            let HardwareNote::Text(text) = &scan.notes[0] else {
+                panic!("Erkennungsfehler ist Klartext, nicht i18n");
+            };
+            assert!(
+                text.starts_with("Hardware-Erkennung teilweise fehlgeschlagen:"),
+                "unerwarteter Hinweis: {text}"
+            );
+            assert!(text.contains(platform));
+            // Der Basisblock bleibt trotzdem gefüllt.
+            assert_eq!(scan.platform, platform);
+            assert_eq!(scan.cpu_cores, 16);
+            assert_eq!(scan.total_mem_gb, 16.0);
+            assert_eq!(scan.model_budget_gb, 8.8);
+        }
+    }
+
+    #[test]
+    fn scan_serialisiert_camel_case_und_ganze_zahlen() {
+        let commands = &[
+            ("nvidia-smi", Some(SMI_RTX_4090)),
+            ("lspci", Some(LSPCI_RTX_4090)),
+        ];
+        let scan = scan_with(commands, &FakeFs::default(), 23_160_000_000);
+        let json = serde_json::to_value(&scan).expect("Scan serialisierbar");
+
+        assert_eq!(json["osVersion"], "6.8.0-155-generic");
+        assert_eq!(json["totalMemGB"], 21.6);
+        assert_eq!(json["gpus"][0]["vramGB"], 24);
+        assert_eq!(json["gpus"][0]["vramLabel"], "24.0 GB");
+        assert_eq!(json["recommendation"]["primary"], "linux-cuda-12.8");
+        assert!(json.get("modelBudgetGB").is_some());
+
+        // Golden-Detail: ganze Zahlen ohne Nachkommastelle wie JSON.stringify.
+        let text = serde_json::to_string(&scan).expect("Serialisierung");
+        assert!(text.contains("\"vramGB\":24,"), "JSON war: {text}");
+        assert!(text.contains("\"modelBudgetGB\":24,"));
+    }
+
+    #[test]
+    fn notiz_wird_als_schluessel_und_klartext_serialisiert() {
+        let schluessel = serde_json::to_value(HardwareNote::key(
+            "hw.note.accelDevice",
+            vec![("list", "accel0".to_string())],
+        ))
+        .expect("serialisierbar");
+        assert_eq!(schluessel["key"], "hw.note.accelDevice");
+        assert_eq!(schluessel["params"]["list"], "accel0");
+
+        let text = serde_json::to_value(HardwareNote::text("kaputt")).expect("serialisierbar");
+        assert_eq!(text, serde_json::Value::String("kaputt".to_string()));
+    }
+
+    /* ------------------------- reale Sonden ------------------------- */
+
+    #[test]
+    fn system_runner_gibt_erfolgreiche_ausgabe_zurueck() {
+        let out = SystemCommandRunner::default().run("sh", &["-c", "printf hallo"]);
+        assert_eq!(out.as_deref(), Some("hallo"));
+    }
+
+    #[test]
+    fn system_runner_schluckt_fehler() {
+        let runner = SystemCommandRunner::default();
+        assert_eq!(runner.run("sh", &["-c", "exit 3"]), None);
+        assert_eq!(runner.run("modelharbor-gibt-es-nicht", &[]), None);
+    }
+
+    #[test]
+    fn system_runner_bricht_bei_zeitueberschreitung_ab() {
+        let runner = SystemCommandRunner::new(Duration::from_millis(200));
+        let started = Instant::now();
+        assert_eq!(runner.run("sh", &["-c", "sleep 3"]), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Timeout greift nicht: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn echte_sonde_auf_dieser_maschine_funktioniert() {
+        let scan = scan_hardware_on_this_host();
+        assert_eq!(scan.platform, platform_name());
+        assert_eq!(scan.arch, arch_name());
+        assert!(scan.cpu_cores >= 1);
+        assert!(scan.total_mem_bytes > 0, "Speichergröße muss lesbar sein");
+        assert!(scan.total_mem_gb > 0.0);
+        assert!(scan.model_budget_gb > 0.0);
+        assert!(!scan.recommendation.candidates.is_empty());
     }
 }
