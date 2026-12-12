@@ -6,13 +6,30 @@
 //! Modell Bilder sehen kann, entscheidet der Vision-Projektor (mmproj) — das
 //! prüft der Server, nicht dieses Modul.
 //!
-//! **Bewusst nicht portiert:** die PDF-Textextraktion (`extractPdfText`). Das
-//! JS nutzt dafür `pdfjs-dist` (legacy build, ohne Worker); ein Rust-Äquivalent
-//! mit derselben Seiten-/Item-Semantik ist nicht im Dependency-Set, und
-//! `pdf-extract`/`lopdf` wären eine neue Abhängigkeit außerhalb der Planliste
-//! mit abweichender Textreihenfolge (kein Golden-Diff). `read_attachment`
-//! lehnt PDFs deshalb mit einer klaren Meldung ab, statt still leeren Text zu
-//! liefern.
+//! **PDF: bewusst Electron-only** (`extractPdfText` bleibt im JS). Das JS nutzt
+//! dafür `pdfjs-dist` (legacy build, ohne Worker); ein Rust-Äquivalent mit
+//! derselben Textsemantik gibt es im Dependency-Set nicht. `pdf-extract`
+//! (0.12, 62 transitive Crates, Lizenzen durchweg permissiv) wurde geprüft und
+//! **verworfen**:
+//!
+//! * **Andere Textreihenfolge.** Auf denselben Test-PDFs liefert `pdfjs-dist`
+//!   „Rechnungsdatum: 5. März 2026“, `pdf-extract` „Rechnu ngsda tu m: 5 . Mä rz
+//!   2 0 2 6“ — Kern-/Sperrungsartefakte, die still im Prompt landen. Ein
+//!   anderer Extraktor ist keine 1:1-Portierung, sondern ein zweites Verhalten.
+//! * **Kein Dekompressionsbudget.** `pdf-extract` entpackt Streams ohne
+//!   Obergrenze; eine 408-KB-Datei mit einem 400-MiB-Flate-Stream beendet den
+//!   Prozess per `abort` (nicht fangbar). In einem IPC-Handler einer langlebigen
+//!   App ist das ein Absturz, kein Fehler — und ohne Eingriff in die Crate lässt
+//!   sich kein Limit davorlegen, weil sie intern erneut entpackt.
+//!
+//! `read_attachment` lehnt PDFs deshalb mit klarer Meldung ab
+//! ([`AttachmentError::PdfUnsupported`]), statt still leeren oder entstellten
+//! Text zu liefern. `ipc::models::attachments_read` gibt das als
+//! `{ name, error }` zurück, die übrigen Anhänge bleiben unberührt. Die Shell
+//! (Phase 5) muss das durchreichen: `.pdf` nicht in den Dialogfiltern anbieten
+//! ([`dialog_filters`]) oder die Ablehnung sichtbar anzeigen. PDF-Text im
+//! Tauri-Build braucht einen eigenen Extraktor (z. B. pdfjs als JS-Sidecar),
+//! nicht dieses Modul.
 //!
 //! Semantik wie im JS-Original:
 //!
@@ -140,7 +157,7 @@ pub enum AttachmentError {
     TooLarge { size_mb: u64, limit_mb: u64 },
     /// Puffer sieht binär aus, ist also kein Text.
     Binary,
-    /// PDF-Textextraktion ist im Rust-Core nicht portiert (pdfjs-dist).
+    /// PDF-Textextraktion bleibt Electron-only (`pdfjs-dist`, siehe Moduldoc).
     PdfUnsupported,
     /// ZIP-Fehler: kaputter Container, fehlender oder zu großer Eintrag.
     Zip(String),

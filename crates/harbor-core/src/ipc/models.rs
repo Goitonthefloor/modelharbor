@@ -1758,6 +1758,41 @@ mod tests {
         assert!(attachments_read(&json!("kein Array")).is_empty());
     }
 
+    /// PDF bleibt Electron-only (siehe `attachments`-Modulkommentar): der Kanal
+    /// liefert einen Fehler je Datei, keinen leeren oder erfundenen Text.
+    #[test]
+    fn attachments_pdf_liefert_fehler_statt_text() {
+        let dir = std::env::temp_dir().join(format!("harbor-ipc-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let pdf = dir.join("papier.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").expect("pdf");
+        let text = dir.join("notiz.txt");
+        std::fs::write(&text, b"hallo").expect("text");
+
+        let out = attachments_read(&json!([
+            pdf.display().to_string(),
+            text.display().to_string()
+        ]));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"], json!("papier.pdf"));
+        assert!(
+            out[0]["error"].as_str().unwrap_or_default().contains("PDF"),
+            "Fehlertext nennt PDF: {}",
+            out[0]
+        );
+        assert!(
+            out[0].get("text").is_none(),
+            "kein leerer Text statt Fehler"
+        );
+        assert_eq!(
+            out[1]["kind"],
+            json!("text"),
+            "Rest der Auswahl bleibt lesbar"
+        );
+        assert_eq!(out[1]["text"], json!("hallo"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn attachments_filters_geben_die_dialog_filter() {
         let filters = attachments_filters("image");
