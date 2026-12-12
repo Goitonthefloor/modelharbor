@@ -1,0 +1,2562 @@
+//! Engine-Lebenszyklus des Bilder-Tabs — `electron/image-service.js` ohne Job-Runner.
+//!
+//! Portiert: HTTP-Bausteine (`request`/`httpJson`/`httpBuffer`), ComfyUI-Sonde
+//! samt 8-Sekunden-Zwischenspeicher (`comfyProbe`, `refreshComfy`, `checkComfy`,
+//! `comfyCheckpointsList`), Prozessstart (`startComfyLocal`, `startSd`),
+//! Beenden (`stopEngine`), Log-Ring (`pushEngineLog`, `attachLogs`), `engineEnv`,
+//! `waitHttp`, `findPython` und `randomToken`.
+//!
+//! Nicht Teil dieses Slices: die Job-Runner (`runSdJob` …) und die
+//! Install-/Download-Orchestrierung. Electron-Gebundenes (`nativeImage`,
+//! `child.kill` aus Electron-Sicht) bleibt draußen — Prozesse laufen über den
+//! injizierbaren [`EngineSpawner`], damit Tests ohne echte Prozesse auskommen.
+//!
+//! Parität: Uhrzeit (`Date.now()`) und Zwischenspeicher-Zeitpunkt kommen von
+//! außen (`now_ms`), Fristen stecken in [`EngineTimings`]. Abweichungen sind an
+//! der jeweiligen Stelle kommentiert.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::time::Instant;
+
+use crate::image_download::is_model_installed;
+use crate::image_logic::{self, HwInfo, Verdict};
+use crate::image_service::{self, ImageServiceError, ImageSettings};
+use crate::image_service_orchestration::{
+    ComfyState, EngineRunState, EngineState, ImageServiceState, SD_ENGINE,
+};
+
+/* ------------------------------ Konstanten ------------------------------ */
+
+/// `MAX_LOG_LINES` — Ringpuffer der Engine-Logs.
+pub const MAX_LOG_LINES: usize = 300;
+
+/// `pushEngineLog` kappt jede Zeile auf 500 Zeichen.
+pub const MAX_LOG_CHARS: usize = 500;
+
+/// Der ComfyUI-Start sammelt nur 120 Zeilen à 300 Zeichen.
+pub const COMFY_LOG_LINES: usize = 120;
+pub const COMFY_LOG_CHARS: usize = 300;
+
+/// `comfyCache` gilt 8 Sekunden pro URL.
+pub const COMFY_CACHE_TTL_MS: f64 = 8_000.0;
+
+/// Voreinstellungen der Fristen (JS: `timeoutMs || 15000` bzw. `|| 60000`).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(15_000);
+pub const BUFFER_TIMEOUT: Duration = Duration::from_millis(60_000);
+
+/// Einzelabfrage im Warteschleifen-Poll (`AbortSignal.timeout(2500)`).
+pub const POLL_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// `comfyProbe` liest `/system_stats` mit 2,5 s und `/object_info` mit 5 s.
+pub const COMFY_STATS_TIMEOUT: Duration = Duration::from_millis(2_500);
+pub const COMFY_INFO_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// `waitHttp`-Takt (`await sleep(800)`).
+pub const WAIT_POLL: Duration = Duration::from_millis(800);
+
+/// Startfristen: ComfyUI 3 min, stable-diffusion.cpp 15 min.
+pub const COMFY_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+pub const SD_WAIT_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// `stopEngine` wartet 3 s auf das Ende nach SIGTERM.
+pub const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Erste Ports der beiden lokalen Engines (`server.freePort`).
+pub const COMFY_PORT: u16 = 10188;
+pub const SD_PORT: u16 = 10120;
+
+/// Lokale Binde-Adresse beider Engines.
+pub const ENGINE_HOST: &str = "127.0.0.1";
+
+/* -------------------------------- Fehler -------------------------------- */
+
+/// Fehler der HTTP-Bausteine und des Engine-Starts.
+///
+/// `code()` liefert den i18n-Schlüssel — aber nur, wo das Original einen
+/// Schlüssel benutzt. Transport- und Statusfehler sind im JS rohe Texte
+/// (`HTTP 500: …`, `fetch`-Exception) und tragen hier deshalb keinen key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// `signal.aborted` bzw. die Engine ist verschwunden (`img.error.aborted`).
+    Aborted,
+    /// Frist ohne Erfolg; `last` ist der letzte Fehlertext wie im JS-Klammerzusatz.
+    Timeout { last: Option<String> },
+    /// Nicht-2xx bei [`http_json`] — Text wie im Original: `HTTP 500: detail`.
+    Http { status: u16, detail: String },
+    /// Nicht-2xx bei [`http_buffer`] — `HTTP 404 <link>`.
+    HttpLink { status: u16, link: String },
+    /// Transportfehler (DNS, Verbindung, TLS) — im JS die `fetch`-Exception.
+    Network { detail: String },
+    /// Ordner ohne `main.py` (`img.error.comfyDir`).
+    ComfyDir,
+    /// Kein Python für ComfyUI gefunden (`img.error.comfyPython`).
+    ComfyPython,
+    /// ComfyUI ließ sich nicht starten (`img.error.comfyLoad`).
+    ComfyLoad { detail: String },
+    /// Dateisystemfehler beim Vorbereiten (im JS eine rohe Exception).
+    Io { detail: String },
+}
+
+impl EngineError {
+    /// i18n-Schlüssel für die Oberfläche, `None` wo das Original rohen Text zeigt.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            EngineError::Aborted => Some("img.error.aborted"),
+            EngineError::Timeout { .. } => Some("img.error.timeout"),
+            EngineError::ComfyDir => Some("img.error.comfyDir"),
+            EngineError::ComfyPython => Some("img.error.comfyPython"),
+            EngineError::ComfyLoad { .. } => Some("img.error.comfyLoad"),
+            EngineError::Http { .. }
+            | EngineError::HttpLink { .. }
+            | EngineError::Network { .. }
+            | EngineError::Io { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // `i18n.t('img.error.aborted')`
+            EngineError::Aborted => f.write_str("Abgebrochen."),
+            // `i18n.t('img.error.timeout') + ' (' + lastError.message + ')'`
+            EngineError::Timeout { last: None } => f.write_str("Zeitüberschreitung."),
+            EngineError::Timeout { last: Some(last) } => write!(f, "Zeitüberschreitung. ({last})"),
+            // `'HTTP ' + answer.status + (detail ? ': ' + detail : '')`
+            EngineError::Http { status, detail } if detail.is_empty() => write!(f, "HTTP {status}"),
+            EngineError::Http { status, detail } => write!(f, "HTTP {status}: {detail}"),
+            // `'HTTP ' + answer.status + ' ' + link`
+            EngineError::HttpLink { status, link } => write!(f, "HTTP {status} {link}"),
+            EngineError::Network { detail } => write!(f, "Verbindung fehlgeschlagen: {detail}"),
+            EngineError::ComfyDir => f.write_str("Ungültiger ComfyUI-Ordner (main.py fehlt)."),
+            EngineError::ComfyPython => f.write_str("Kein Python für ComfyUI gefunden."),
+            EngineError::ComfyLoad { detail } => {
+                write!(f, "Checkpoint-Liste nicht lesbar: {detail}")
+            }
+            EngineError::Io { detail } => write!(f, "Dateizugriff fehlgeschlagen: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Fehler vor dem eigentlichen Engine-Start (`startSd` wirft sie im Original).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SdStartError {
+    /// Unbekannte Modell-ID (`img.error.modelUnknown`).
+    ModelUnknown { id: String },
+    /// Das Backend `sd-cpp` ist nicht installiert (`img.error.engineMissing`).
+    EngineMissing { id: String },
+    /// Modelldateien fehlen (`img.error.modelMissing`).
+    ModelMissing { id: String },
+    /// Modell passt nicht in VRAM/RAM (`img.error.modelTooBig`).
+    ModelTooBig { id: String },
+    /// Port, Argumente oder Manifest ließen sich nicht bestimmen (roher Text).
+    CannotStart { message: String },
+}
+
+impl SdStartError {
+    /// i18n-Schlüssel für die Oberfläche, `None` für rohe Texte.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            SdStartError::ModelUnknown { .. } => Some("img.error.modelUnknown"),
+            SdStartError::EngineMissing { .. } => Some("img.error.engineMissing"),
+            SdStartError::ModelMissing { .. } => Some("img.error.modelMissing"),
+            SdStartError::ModelTooBig { .. } => Some("img.error.modelTooBig"),
+            SdStartError::CannotStart { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SdStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SdStartError::ModelUnknown { id } => write!(f, "Unbekanntes Bildmodell: {id}"),
+            SdStartError::EngineMissing { id } => write!(f, "Engine fehlt: {id}"),
+            SdStartError::ModelMissing { id } => write!(f, "Modell fehlt: {id}"),
+            SdStartError::ModelTooBig { id } => {
+                write!(f, "Modell zu groß für diese Hardware: {id}")
+            }
+            SdStartError::CannotStart { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SdStartError {}
+
+/* -------------------------------- HTTP ---------------------------------- */
+
+/// Optionen eines HTTP-Aufrufs (das `options`-Objekt im Original).
+#[derive(Debug, Clone, Default)]
+pub struct RequestOptions {
+    /// Standard `GET`.
+    pub method: Option<String>,
+    /// JSON-Koerper; setzt `Content-Type: application/json` (wie im JS).
+    pub body: Option<Value>,
+    /// Roher Koerper (ohne Content-Type-Zwang).
+    pub raw_body: Option<Vec<u8>>,
+    pub headers: Vec<(String, String)>,
+    /// Frist; Standard [`REQUEST_TIMEOUT`].
+    pub timeout: Option<Duration>,
+}
+
+/// Ergebnis von [`request`] — `answer` zerlegt in Status und Text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub text: String,
+    /// Im Original das `timedOut`-Flag. Bleibt immer `false`: eine
+    /// Zeitüberschreitung bricht ab und wird zu [`EngineError::Timeout`] —
+    /// genau wie im JS, wo der Abort vor dem Zurückgeben wirft.
+    pub timed_out: bool,
+}
+
+/// Antwort von [`http_buffer`]: Bytes plus `content-length` (0, wenn unbekannt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpBuffer {
+    pub bytes: Vec<u8>,
+    pub length: u64,
+}
+
+/// Ein Client für alle Engine-Aufrufe; Weiterleitungen werden verfolgt.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// `request()`: ein HTTP-Aufruf mit Frist.
+///
+/// Das JS nimmt dafür `AbortController` + `fetch`; hier begrenzt
+/// `timeout_at` Kopf- und Koerperphase gemeinsam auf dieselbe Frist.
+pub async fn request(
+    client: &reqwest::Client,
+    link: &str,
+    options: &RequestOptions,
+) -> Result<HttpResponse, EngineError> {
+    let method = options.method.as_deref().unwrap_or("GET");
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut builder = client.request(method, link);
+
+    // `headers: options.body != null ? {'Content-Type': 'application/json', …} : headers`
+    match (&options.body, &options.raw_body) {
+        (Some(body), _) => {
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(body);
+        }
+        (None, Some(raw)) => {
+            builder = builder.body(raw.clone());
+        }
+        (None, None) => {}
+    }
+    for (key, value) in &options.headers {
+        builder = builder.header(key.as_str(), value.as_str());
+    }
+
+    let deadline = Instant::now() + options.timeout.unwrap_or(REQUEST_TIMEOUT);
+    let response = match tokio::time::timeout_at(deadline, builder.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return Err(EngineError::Network {
+                detail: err.to_string(),
+            })
+        }
+        Err(_) => return Err(EngineError::Timeout { last: None }),
+    };
+    let status = response.status();
+    let text = match tokio::time::timeout_at(deadline, response.text()).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => {
+            return Err(EngineError::Network {
+                detail: err.to_string(),
+            })
+        }
+        Err(_) => return Err(EngineError::Timeout { last: None }),
+    };
+    Ok(HttpResponse {
+        status: status.as_u16(),
+        ok: status.is_success(),
+        text,
+        timed_out: false,
+    })
+}
+
+/// `httpJson()`: Antwort als JSON, Nicht-2xx als [`EngineError::Http`].
+///
+/// Kaputtes JSON ist kein Fehler — das Original lässt `data` dann `null`.
+pub async fn http_json(
+    client: &reqwest::Client,
+    link: &str,
+    options: &RequestOptions,
+) -> Result<Value, EngineError> {
+    let response = request(client, link, options).await?;
+    let data = if response.text.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&response.text).unwrap_or(Value::Null)
+    };
+    if !response.ok {
+        return Err(EngineError::Http {
+            status: response.status,
+            detail: image_service::error_detail(Some(&data), Some(&response.text)),
+        });
+    }
+    Ok(data)
+}
+
+/// `httpBuffer()`: Binaerantwort samt erwarteter Laenge (Standardfrist 60 s).
+pub async fn http_buffer(
+    client: &reqwest::Client,
+    link: &str,
+    options: &RequestOptions,
+) -> Result<HttpBuffer, EngineError> {
+    let deadline = Instant::now() + options.timeout.unwrap_or(BUFFER_TIMEOUT);
+    let response = match tokio::time::timeout_at(deadline, client.get(link).send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return Err(EngineError::Network {
+                detail: err.to_string(),
+            })
+        }
+        Err(_) => return Err(EngineError::Timeout { last: None }),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Err(EngineError::HttpLink {
+            status: status.as_u16(),
+            link: link.to_string(),
+        });
+    }
+    let length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let bytes = match tokio::time::timeout_at(deadline, response.bytes()).await {
+        Ok(Ok(bytes)) => bytes.to_vec(),
+        Ok(Err(err)) => {
+            return Err(EngineError::Network {
+                detail: err.to_string(),
+            })
+        }
+        Err(_) => return Err(EngineError::Timeout { last: None }),
+    };
+    Ok(HttpBuffer { bytes, length })
+}
+
+/* -------------------------------- Comfy --------------------------------- */
+
+/// `comfyCache` der Service-Closure: eine Antwort je URL, 8 Sekunden gültig.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComfyCache {
+    pub at: f64,
+    pub url: String,
+    pub value: Option<ComfyState>,
+}
+
+impl ComfyCache {
+    /// `comfyCache = {at: 0, url: '', value: null}` (`stopEngine`).
+    pub fn clear(&mut self) {
+        *self = ComfyCache::default();
+    }
+
+    /// Treffer, solange URL passt und der Eintrag juenger als 8 s ist.
+    fn fresh(&self, url: &str, now_ms: f64) -> Option<ComfyState> {
+        if self.url != url {
+            return None;
+        }
+        if now_ms - self.at >= COMFY_CACHE_TTL_MS {
+            return None;
+        }
+        self.value.clone()
+    }
+}
+
+/// `String(wert)` aus dem JS.
+fn string_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(string_value).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// Extrahiert die Checkpoint-Namen aus `/object_info/CheckpointLoaderSimple`.
+///
+/// `field` ist im Original entweder `[[…]]` oder `[…]`; leere Eintraege und
+/// `None` fallen raus.
+pub fn checkpoint_names(info: &Value) -> Vec<String> {
+    let list = match info.pointer("/CheckpointLoaderSimple/input/required/ckpt_name") {
+        Some(Value::Array(items)) => match items.first() {
+            Some(Value::Array(inner)) => inner.clone(),
+            _ => items.clone(),
+        },
+        _ => return Vec::new(),
+    };
+    list.iter()
+        .map(string_value)
+        .filter(|name| !name.is_empty() && name != "None")
+        .collect()
+}
+
+/// `comfyCheckpoints(url)`: Namensliste, bei jedem Fehler leer.
+pub async fn comfy_checkpoints(client: &reqwest::Client, url: &str) -> Vec<String> {
+    let link = format!("{url}/object_info/CheckpointLoaderSimple");
+    let options = RequestOptions {
+        timeout: Some(COMFY_INFO_TIMEOUT),
+        ..RequestOptions::default()
+    };
+    match http_json(client, &link, &options).await {
+        Ok(info) => checkpoint_names(&info),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `comfyProbe(url, force)`: Erreichbarkeit, Version und Checkpoints.
+///
+/// Ohne `http(s)`-Ziel bleibt die Sonde offline und traegt — wie im Original —
+/// einen leeren Fehlertext (`error: ''`), nicht `null`.
+pub async fn comfy_probe(
+    client: &reqwest::Client,
+    target: &str,
+    dir: &str,
+    force: bool,
+    cache: &mut ComfyCache,
+    now_ms: f64,
+) -> ComfyState {
+    let target = target.trim();
+    let offline = |error: Option<String>| ComfyState {
+        url: target.to_string(),
+        dir: dir.to_string(),
+        online: false,
+        version: None,
+        checkpoints: Vec::new(),
+        error,
+    };
+
+    if target.is_empty() || !image_service::is_http_url(target) {
+        return offline(Some(String::new()));
+    }
+    if !force {
+        if let Some(cached) = cache.fresh(target, now_ms) {
+            return cached;
+        }
+    }
+
+    let options = RequestOptions {
+        timeout: Some(COMFY_STATS_TIMEOUT),
+        ..RequestOptions::default()
+    };
+    let value = match http_json(client, &format!("{target}/system_stats"), &options).await {
+        Ok(stats) => {
+            // `system.comfyui_version ? String(system.comfyui_version) : null`
+            let version = stats
+                .pointer("/system/comfyui_version")
+                .filter(|value| image_service::js_truthy(value))
+                .map(string_value);
+            let checkpoints = comfy_checkpoints(client, target).await;
+            ComfyState {
+                url: target.to_string(),
+                dir: dir.to_string(),
+                online: true,
+                version,
+                checkpoints,
+                error: None,
+            }
+        }
+        Err(error) => offline(Some(error.to_string())),
+    };
+
+    cache.at = now_ms;
+    cache.url = target.to_string();
+    cache.value = Some(value.clone());
+    value
+}
+
+/// `refreshComfy(url)`: Sonde mit `force` und Uebernahme in `state.comfy`.
+///
+/// Das Original mergt `{...state.comfy, ...value}`; `value` traegt alle sechs
+/// Felder, deshalb ist die Zuweisung dasselbe.
+pub async fn refresh_comfy(
+    client: &reqwest::Client,
+    url: &str,
+    dir: &str,
+    state: &mut ImageServiceState,
+    cache: &mut ComfyCache,
+    now_ms: f64,
+) -> ComfyState {
+    let value = comfy_probe(client, url, dir, true, cache, now_ms).await;
+    state.comfy = value.clone();
+    value
+}
+
+/// Ergebnis von [`check_comfy`]: Sonde plus der Patch fuer `saveImageSettings`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckComfyOutcome {
+    pub comfy: ComfyState,
+    /// `{comfy: {url}}` — die normalisierte Adresse.
+    pub settings_patch: Value,
+}
+
+/// `checkComfy(url)`: Adresse normalisieren, sondieren und merken.
+pub async fn check_comfy(
+    client: &reqwest::Client,
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    url: Option<&str>,
+    cache: &mut ComfyCache,
+    now_ms: f64,
+) -> Result<CheckComfyOutcome, ImageServiceError> {
+    let raw = url.unwrap_or(settings.comfy.url.as_str());
+    let target = image_service::normalize_url(raw)?;
+    let value = refresh_comfy(client, &target, &settings.comfy.dir, state, cache, now_ms).await;
+    Ok(CheckComfyOutcome {
+        settings_patch: json!({ "comfy": { "url": target } }),
+        comfy: value,
+    })
+}
+
+/// `comfyCheckpointsList()`: Checkpoints der eingestellten ComfyUI-Adresse.
+pub async fn comfy_checkpoints_list(
+    client: &reqwest::Client,
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    cache: &mut ComfyCache,
+    now_ms: f64,
+) -> Vec<String> {
+    let url = settings.comfy.url.as_str();
+    if url.is_empty() || !image_service::is_http_url(url) {
+        return Vec::new();
+    }
+    let value = refresh_comfy(client, url, &settings.comfy.dir, state, cache, now_ms).await;
+    value.checkpoints
+}
+
+/* ------------------------------ Logs, Env ------------------------------- */
+
+/// `pushEngineLog`/`attachLogs` in einem: trimmen, kappen, Ring halten.
+pub fn push_log(logs: &mut Vec<String>, line: &str, max_lines: usize, max_chars: usize) {
+    let text = line.trim();
+    if text.is_empty() {
+        return;
+    }
+    logs.push(text.chars().take(max_chars).collect());
+    if logs.len() > max_lines {
+        let excess = logs.len() - max_lines;
+        logs.drain(0..excess);
+    }
+}
+
+/// `pushEngineLog(line)` — max. 300 Zeilen à 500 Zeichen.
+pub fn push_engine_log(logs: &mut Vec<String>, line: &str) {
+    push_log(logs, line, MAX_LOG_LINES, MAX_LOG_CHARS);
+}
+
+/// Der eigene Ring des ComfyUI-Starts (120 Zeilen à 300 Zeichen).
+pub fn push_comfy_log(logs: &mut Vec<String>, line: &str) {
+    push_log(logs, line, COMFY_LOG_LINES, COMFY_LOG_CHARS);
+}
+
+/// `randomToken(size = 8)`: Hex-Zeichenkette aus `size` Zufallsbytes.
+pub fn random_token(size: usize) -> String {
+    let mut bytes = vec![0u8; size.max(1)];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // Wie die anderen Ports: ohne Zufallsquelle bleibt ein fester Ersatz,
+        // statt zu werfen — der Token dient nur der Eindeutigkeit.
+        return "0".repeat(size.max(1) * 2);
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `engineEnv(binary)`: Bibliothekspfad des Backend-Ordners voranstellen.
+///
+/// Linux `LD_LIBRARY_PATH`, macOS `DYLD_LIBRARY_PATH`, Windows `PATH`.
+pub fn engine_env(
+    platform: &str,
+    binary: &Path,
+    inherited: &[(String, String)],
+) -> Vec<(String, String)> {
+    let dir = binary
+        .parent()
+        .map(|parent| parent.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (key, separator) = match platform {
+        "win32" => ("PATH", ";"),
+        "darwin" => ("DYLD_LIBRARY_PATH", ":"),
+        _ => ("LD_LIBRARY_PATH", ":"),
+    };
+    let current = inherited
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let value = format!("{dir}{separator}{current}");
+
+    let mut env = inherited.to_vec();
+    match env.iter_mut().find(|(name, _)| name == key) {
+        Some(entry) => entry.1 = value,
+        None => env.push((key.to_string(), value)),
+    }
+    env
+}
+
+/// Die geerbte Umgebung des App-Prozesses (`{...process.env}`).
+pub fn process_env() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+/// `findPython(dir, main)`: Python neben `main.py` suchen, sonst System-Python.
+///
+/// Abweichung zum Original: das JS prueft Windows-Pfade mit
+/// `candidate.startsWith(path.sep)` — ein `C:\…`-Pfad besteht das nie und wird
+/// ungeprueft zurueckgegeben. Hier entscheidet `is_absolute`, und vorhandene
+/// Kandidaten haben Vorrang.
+///
+/// Der System-Python ist immer ein Kandidat, deshalb liefert die Funktion wie
+/// das Original nie `None` — [`EngineError::ComfyPython`] bleibt fuer einen
+/// leeren Kandidaten-Satz stehen.
+pub fn find_python(platform: &str, dir: &Path, main: &Path) -> Option<String> {
+    let base = main.parent().unwrap_or(dir);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let fallback = if platform == "win32" {
+        candidates.push(base.join("python_embeded").join("python.exe"));
+        candidates.push(base.join("venv").join("Scripts").join("python.exe"));
+        candidates.push(base.join(".venv").join("Scripts").join("python.exe"));
+        "python"
+    } else {
+        candidates.push(base.join("venv").join("bin").join("python"));
+        candidates.push(base.join(".venv").join("bin").join("python"));
+        candidates.push(base.join("venv").join("bin").join("python3"));
+        candidates.push(base.join(".venv").join("bin").join("python3"));
+        "python3"
+    };
+    for candidate in candidates {
+        if candidate.is_absolute() && candidate.exists() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    Some(fallback.to_string())
+}
+
+/* ------------------------------- Prozesse ------------------------------- */
+
+/// Beschreibung eines Engine-Starts — Argumente, Arbeitsordner, Umgebung.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    /// Vollstaendige Umgebung des Kindprozesses.
+    pub env: Vec<(String, String)>,
+}
+
+/// Ein laufender Engine-Prozess (im JS das `ChildProcess`-Handle).
+pub trait EngineProcess: Send + Sync {
+    /// Griff-Identitaet — das JS vergleicht `state.engine.child === child`.
+    fn id(&self) -> u64;
+    /// `child.killed`: true, sobald die App ein Signal abgeschickt hat.
+    fn killed(&self) -> bool;
+    fn is_exited(&self) -> bool;
+    /// `child.kill()`; `force` entspricht `SIGKILL` statt `SIGTERM`.
+    fn kill(&self, force: bool);
+    /// Seit dem letzten Aufruf gelesene Ausgabezeilen.
+    fn drain_logs(&self) -> Vec<String>;
+}
+
+/// Startet Engines. Tests setzen einen Doppel ein; die Vorgabe startet echte
+/// Kindprozesse ohne Shell.
+pub trait EngineSpawner: Send + Sync {
+    fn spawn(&self, request: &SpawnRequest) -> Result<Arc<dyn EngineProcess>, String>;
+    /// Griff zu einem frueheren Start (`state.engine.child` im Original).
+    fn process(&self, id: u64) -> Option<Arc<dyn EngineProcess>>;
+}
+
+/// Prozessverwaltung mit `std::process`: Pipes werden in Threads geleert.
+#[derive(Debug)]
+pub struct SystemEngineSpawner {
+    next_id: AtomicU64,
+    processes: Mutex<HashMap<u64, Arc<StdEngineProcess>>>,
+}
+
+impl SystemEngineSpawner {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            processes: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+impl EngineSpawner for SystemEngineSpawner {
+    fn spawn(&self, request: &SpawnRequest) -> Result<Arc<dyn EngineProcess>, String> {
+        let mut command = std::process::Command::new(&request.program);
+        command
+            .args(&request.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &request.cwd {
+            command.current_dir(cwd);
+        }
+        command.envs(
+            request
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Kein Konsolenfenster (JS: `windowsHide: true`).
+            command.creation_flags(0x0800_0000);
+        }
+
+        let mut child = command.spawn().map_err(|err| err.to_string())?;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let process = Arc::new(StdEngineProcess {
+            id,
+            pid: child.id(),
+            killed: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            logs: Mutex::new(Vec::new()),
+        });
+
+        if let Some(stdout) = child.stdout.take() {
+            pump(Arc::clone(&process), stdout);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pump(Arc::clone(&process), stderr);
+        }
+        let exited = Arc::clone(&process);
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            exited.exited.store(true, Ordering::SeqCst);
+        });
+
+        let mut processes = self
+            .processes
+            .lock()
+            .map_err(|_| "Prozessliste ist gesperrt".to_string())?;
+        processes.insert(id, Arc::clone(&process));
+        Ok(process)
+    }
+
+    fn process(&self, id: u64) -> Option<Arc<dyn EngineProcess>> {
+        let processes = self.processes.lock().ok()?;
+        let process = processes.get(&id).cloned()?;
+        Some(process as Arc<dyn EngineProcess>)
+    }
+}
+
+/// Liest eine Pipe zeilenweise in den Log-Puffer des Prozesses.
+fn pump(process: Arc<StdEngineProcess>, pipe: impl Read + Send + 'static) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(mut logs) = process.logs.lock() {
+                push_engine_log(&mut logs, &line);
+            }
+        }
+    });
+}
+
+/// Echter Kindprozess (stdin geschlossen, stdout/stderr in Threads geleert).
+#[derive(Debug)]
+pub struct StdEngineProcess {
+    id: u64,
+    pid: u32,
+    killed: AtomicBool,
+    exited: AtomicBool,
+    logs: Mutex<Vec<String>>,
+}
+
+impl EngineProcess for StdEngineProcess {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn killed(&self) -> bool {
+        self.killed.load(Ordering::SeqCst)
+    }
+
+    fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    fn kill(&self, force: bool) {
+        self.killed.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+            // Der Prozess kann zwischenzeitlich beendet sein — ESRCH ist egal.
+            unsafe {
+                libc::kill(self.pid as i32, signal);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut command = std::process::Command::new("taskkill");
+            command.args(["/PID", &self.pid.to_string()]);
+            if force {
+                command.arg("/F");
+            }
+            let _ = command.status();
+        }
+    }
+
+    fn drain_logs(&self) -> Vec<String> {
+        match self.logs.lock() {
+            Ok(mut logs) => std::mem::take(&mut *logs),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/* ------------------------------- Warten --------------------------------- */
+
+/// `waitHttp(link, timeoutMs, alive)`: pollen bis 2xx, sonst Timeout.
+///
+/// Bricht sofort mit [`EngineError::Aborted`] ab, wenn `alive` false liefert —
+/// im Original der Griff-Vergleich gegen den gestarteten Prozess.
+pub async fn wait_http(
+    client: &reqwest::Client,
+    link: &str,
+    timeout: Duration,
+    poll: Duration,
+    poll_timeout: Duration,
+    mut alive: impl FnMut() -> bool,
+) -> Result<(), EngineError> {
+    let started = Instant::now();
+    let mut last_error: Option<String> = None;
+    while started.elapsed() < timeout {
+        if !alive() {
+            return Err(EngineError::Aborted);
+        }
+        match tokio::time::timeout(poll_timeout, client.get(link).send()).await {
+            Ok(Ok(response)) if response.status().is_success() => return Ok(()),
+            Ok(Ok(response)) => last_error = Some(format!("HTTP {}", response.status().as_u16())),
+            Ok(Err(err)) => last_error = Some(err.to_string()),
+            // `AbortSignal.timeout(2500)` im Poll.
+            Err(_) => last_error = Some("Zeitüberschreitung.".to_string()),
+        }
+        tokio::time::sleep(poll).await;
+    }
+    Err(EngineError::Timeout { last: last_error })
+}
+
+/// Fristen des Engine-Starts; Tests nehmen kurze Werte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTimings {
+    /// Gesamtfrist des `waitHttp` (SD 15 min, ComfyUI 3 min).
+    pub wait_timeout: Duration,
+    /// Takt zwischen zwei Polls.
+    pub poll: Duration,
+    /// Frist eines einzelnen Polls.
+    pub poll_timeout: Duration,
+    /// Frist nach SIGTERM in [`stop_engine`].
+    pub stop_grace: Duration,
+}
+
+impl Default for EngineTimings {
+    fn default() -> Self {
+        Self {
+            wait_timeout: SD_WAIT_TIMEOUT,
+            poll: WAIT_POLL,
+            poll_timeout: POLL_TIMEOUT,
+            stop_grace: STOP_GRACE,
+        }
+    }
+}
+
+impl EngineTimings {
+    /// Vorgaben fuer `startSd` (15 min Startfrist).
+    pub fn sd() -> Self {
+        Self::default()
+    }
+
+    /// Vorgaben fuer `startComfyLocal` (3 min Startfrist).
+    pub fn comfy() -> Self {
+        Self {
+            wait_timeout: COMFY_WAIT_TIMEOUT,
+            ..Self::default()
+        }
+    }
+}
+
+/* ---------------------------- Pfad-Hilfen ------------------------------- */
+
+/// `path.resolve(...)` ohne Dateisystem: relative Pfade haengen am `cwd`.
+pub fn resolve_path(cwd: &Path, candidate: &str) -> PathBuf {
+    let path = Path::new(candidate);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    normalize_path(&joined)
+}
+
+/// Lexikalisch normalisieren (`.` verwerfen, `..` aufloesen).
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Griff aus `state.startedComfy` (im Port die Spawner-ID).
+fn proc_id(value: &Option<Value>) -> Option<u64> {
+    value.as_ref().and_then(Value::as_u64)
+}
+
+/// `state.startedComfy = child`.
+fn set_proc(value: &mut Option<Value>, id: u64) {
+    *value = Some(Value::from(id));
+}
+
+/// Die letzten `count` Logzeilen, mit `' | '` verbunden (wie im Original).
+fn tail(logs: &[String], count: usize) -> String {
+    let start = logs.len().saturating_sub(count);
+    logs[start..].join(" | ")
+}
+
+/// `Option<T>` als JSON (`undefined` ⇒ `null`).
+fn option_value<T: serde::Serialize>(value: &Option<T>) -> Value {
+    match value {
+        Some(inner) => serde_json::to_value(inner).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/* -------------------------------- Start --------------------------------- */
+
+/// Eingaben fuer [`start_sd`] — alles, was das Original selbst beschafft.
+pub struct SdStartRequest<'a> {
+    pub model_id: &'a str,
+    pub settings: &'a ImageSettings,
+    /// Ergebnis von `scanHardware()`.
+    pub hardware: Option<&'a HwInfo>,
+    /// Ergebnis von `listInstalledEngines(backendsDir)`.
+    pub installed: &'a [Value],
+    /// `os.cpus().length` — Threads = `max(1, cpus - 1)`.
+    pub cpu_count: usize,
+    /// `process.platform` fuer [`engine_env`].
+    pub platform: &'a str,
+    /// `Date.now()` beim Start.
+    pub now_ms: f64,
+    pub timings: EngineTimings,
+}
+
+/// Ergebnis von [`start_sd`]: laeuft die Engine oder steht sie auf `error`?
+#[derive(Debug, Clone, PartialEq)]
+pub enum SdStartOutcome {
+    /// Engine laeuft; der Patch gehoert in `saveImageSettings`.
+    Ready { settings_patch: Value },
+    /// Start gescheitert, der Grund steht in `state.engine.error`.
+    Failed { error: String },
+}
+
+/// `startSd(modelId, hw)`: stable-diffusion.cpp starten und auf den Server warten.
+///
+/// Fehler vor dem Spawn werden geworfen (wie im Original); alles danach landet
+/// in `state.engine` und die Funktion endet mit [`SdStartOutcome::Failed`].
+pub async fn start_sd(
+    state: &mut ImageServiceState,
+    request: &SdStartRequest<'_>,
+    spawner: &dyn EngineSpawner,
+    client: &reqwest::Client,
+) -> Result<SdStartOutcome, SdStartError> {
+    let cfg = request.settings;
+    let Some(entry) = image_logic::model(request.model_id) else {
+        return Err(SdStartError::ModelUnknown {
+            id: request.model_id.to_string(),
+        });
+    };
+    // `installed.find(item => item.id === 'sd-cpp')`
+    let manifest = request
+        .installed
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(SD_ENGINE));
+    let Some(manifest) = manifest else {
+        return Err(SdStartError::EngineMissing {
+            id: "stable-diffusion.cpp".to_string(),
+        });
+    };
+    let server_path = manifest
+        .get("serverPath")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| SdStartError::CannotStart {
+            message: "serverPath fehlt im Engine-Manifest".to_string(),
+        })?;
+
+    if !is_model_installed(&cfg.paths.models_dir, request.model_id) {
+        return Err(SdStartError::ModelMissing {
+            id: entry.name.clone(),
+        });
+    }
+    let fit =
+        image_logic::evaluate_model_fit(request.model_id, request.hardware, state.free_disk_gb);
+    if fit.verdict == Verdict::TooBig {
+        return Err(SdStartError::ModelTooBig {
+            id: entry.name.clone(),
+        });
+    }
+
+    let port = crate::runtime::free_port(SD_PORT, ENGINE_HOST)
+        .await
+        .map_err(|err| SdStartError::CannotStart {
+            message: err.to_string(),
+        })?;
+    let model_dir = cfg.paths.models_dir.join(request.model_id);
+    let mut args =
+        image_logic::sd_server_model_args(request.model_id, &model_dir).map_err(|err| {
+            SdStartError::CannotStart {
+                message: err.to_string(),
+            }
+        })?;
+    args.push("--listen-ip".to_string());
+    args.push(ENGINE_HOST.to_string());
+    args.push("--listen-port".to_string());
+    args.push(port.to_string());
+    args.push("--threads".to_string());
+    args.push(request.cpu_count.saturating_sub(1).max(1).to_string());
+    if fit.offload {
+        args.push("--offload-to-cpu".to_string());
+    }
+    if fit.verdict == Verdict::Ram {
+        args.push("--vae-on-cpu".to_string());
+    }
+
+    let url = format!("http://{ENGINE_HOST}:{port}");
+    let spawn_request = SpawnRequest {
+        program: server_path.to_string_lossy().to_string(),
+        args,
+        cwd: server_path.parent().map(Path::to_path_buf),
+        env: engine_env(request.platform, &server_path, &process_env()),
+    };
+
+    let process = match spawner.spawn(&spawn_request) {
+        Ok(process) => process,
+        Err(message) => {
+            // Im Original setzt das asynchrone `error`-Ereignis den Zustand;
+            // hier steht der Startfehler direkt im Engine-Zustand.
+            state.engine = EngineState {
+                state: EngineRunState::Error,
+                engine_id: Some(SD_ENGINE.to_string()),
+                model_id: Some(request.model_id.to_string()),
+                model_name: Some(entry.name.clone()),
+                port: Some(port),
+                url: Some(url),
+                error: Some(message.clone()),
+                ..EngineState::default()
+            };
+            return Ok(SdStartOutcome::Failed { error: message });
+        }
+    };
+
+    state.engine = EngineState {
+        state: EngineRunState::Loading,
+        engine_id: Some(SD_ENGINE.to_string()),
+        model_id: Some(request.model_id.to_string()),
+        model_name: Some(entry.name.clone()),
+        port: Some(port),
+        url: Some(url.clone()),
+        error: None,
+        logs: Vec::new(),
+        started_at: Some(request.now_ms),
+        phase: Some("start".to_string()),
+        child: Some(process.id()),
+    };
+
+    let id = process.id();
+    let ready = wait_http(
+        client,
+        &format!("{url}/sdapi/v1/options"),
+        request.timings.wait_timeout,
+        request.timings.poll,
+        request.timings.poll_timeout,
+        || state.engine.child == Some(id) && !process.killed(),
+    )
+    .await;
+
+    // `attachLogs` sammelt waehrend des Wartens; nach dem Ende nachziehen.
+    for line in process.drain_logs() {
+        push_engine_log(&mut state.engine.logs, &line);
+    }
+
+    match ready {
+        Ok(()) => {
+            // `if (state.engine.child === child && state.engine.state === 'loading')`
+            if state.engine.child == Some(id) && state.engine.state == EngineRunState::Loading {
+                state.engine.state = EngineRunState::Running;
+                state.engine.phase = Some("ready".to_string());
+            }
+            let workflow = image_logic::recommended_workflow(request.model_id, request.hardware);
+            Ok(SdStartOutcome::Ready {
+                settings_patch: json!({
+                    "engineId": SD_ENGINE,
+                    "modelId": request.model_id,
+                    "workflowId": option_value(&workflow),
+                }),
+            })
+        }
+        Err(error) => {
+            if state.engine.child == Some(id) {
+                let error_tail = tail(&state.engine.logs, 8);
+                let message = if error_tail.is_empty() {
+                    error.to_string()
+                } else {
+                    format!("{error} - {error_tail}")
+                };
+                state.engine.state = EngineRunState::Error;
+                state.engine.error = Some(message.clone());
+                state.engine.child = None;
+                process.kill(true);
+                return Ok(SdStartOutcome::Failed { error: message });
+            }
+            Ok(SdStartOutcome::Failed {
+                error: error.to_string(),
+            })
+        }
+    }
+}
+
+/// Eingaben fuer [`start_comfy_local`].
+pub struct ComfyStartRequest<'a> {
+    pub settings: &'a ImageSettings,
+    /// Rohe Nutzereingabe (`dirInput`); leer ⇒ Einstellung.
+    pub dir_input: Option<&'a str>,
+    /// Basis fuer `path.resolve` (im Original das Arbeitsverzeichnis).
+    pub cwd: &'a Path,
+    /// `process.platform` fuer [`find_python`].
+    pub platform: &'a str,
+    pub now_ms: f64,
+    pub timings: EngineTimings,
+}
+
+/// Ergebnis von [`start_comfy_local`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComfyStartOutcome {
+    pub comfy: ComfyState,
+    /// `saveImageSettings({comfy: {url, dir}})` — nur nach einem echten Start.
+    pub settings_patch: Option<Value>,
+}
+
+/// `startComfyLocal(dirInput)`: vorhandenes ComfyUI nutzen oder `main.py` starten.
+pub async fn start_comfy_local(
+    state: &mut ImageServiceState,
+    request: &ComfyStartRequest<'_>,
+    spawner: &dyn EngineSpawner,
+    client: &reqwest::Client,
+    cache: &mut ComfyCache,
+) -> Result<ComfyStartOutcome, EngineError> {
+    let cfg = request.settings;
+
+    // `path.resolve(String(dirInput || cfg.comfy.dir || ''))`
+    let raw = request
+        .dir_input
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(cfg.comfy.dir.clone()).filter(|dir| !dir.is_empty()))
+        .unwrap_or_default();
+    let dir = resolve_path(request.cwd, &raw);
+    if raw.is_empty() || dir == normalize_path(request.cwd) {
+        return Err(EngineError::ComfyDir);
+    }
+
+    let candidates = [dir.join("main.py"), dir.join("ComfyUI").join("main.py")];
+    let Some(main) = candidates.iter().find(|file| file.exists()).cloned() else {
+        return Err(EngineError::ComfyDir);
+    };
+
+    // Laeuft schon ein von der App gestartetes ComfyUI, reicht eine Sonde.
+    if let Some(process) = proc_id(&state.started_comfy).and_then(|id| spawner.process(id)) {
+        if !process.killed() {
+            let value = refresh_comfy(
+                client,
+                &cfg.comfy.url,
+                &cfg.comfy.dir,
+                state,
+                cache,
+                request.now_ms,
+            )
+            .await;
+            if value.online {
+                return Ok(ComfyStartOutcome {
+                    comfy: value,
+                    settings_patch: None,
+                });
+            }
+        }
+    }
+
+    let Some(python) = find_python(request.platform, &dir, &main) else {
+        return Err(EngineError::ComfyPython);
+    };
+    let port = crate::runtime::free_port(COMFY_PORT, ENGINE_HOST)
+        .await
+        .map_err(|err| EngineError::Network {
+            detail: err.to_string(),
+        })?;
+    let output = cfg.paths.images_dir.join("comfy");
+    std::fs::create_dir_all(&output).map_err(|err| EngineError::Io {
+        detail: err.to_string(),
+    })?;
+
+    let spawn_request = SpawnRequest {
+        program: python,
+        args: vec![
+            main.to_string_lossy().to_string(),
+            "--listen".to_string(),
+            ENGINE_HOST.to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "--output-directory".to_string(),
+            output.to_string_lossy().to_string(),
+        ],
+        cwd: main.parent().map(Path::to_path_buf),
+        // `env: process.env` — ComfyUI bekommt die App-Umgebung unveraendert.
+        env: process_env(),
+    };
+    let process = spawner
+        .spawn(&spawn_request)
+        // Im Original setzt das `error`-Ereignis den Zustand und `waitHttp`
+        // bricht mit `img.error.aborted` ab; hier steht der Grund direkt drin.
+        .map_err(|message| EngineError::ComfyLoad { detail: message })?;
+
+    let url = format!("http://{ENGINE_HOST}:{port}");
+    let dir_text = dir.to_string_lossy().to_string();
+    let id = process.id();
+    set_proc(&mut state.started_comfy, id);
+    state.comfy = ComfyState {
+        url: url.clone(),
+        dir: dir_text.clone(),
+        online: false,
+        version: state.comfy.version.clone(),
+        checkpoints: Vec::new(),
+        error: state.comfy.error.clone(),
+    };
+
+    let mut logs: Vec<String> = Vec::new();
+    let ready = wait_http(
+        client,
+        &format!("{url}/system_stats"),
+        request.timings.wait_timeout,
+        request.timings.poll,
+        request.timings.poll_timeout,
+        || proc_id(&state.started_comfy) == Some(id) && !process.killed(),
+    )
+    .await;
+
+    for line in process.drain_logs() {
+        push_comfy_log(&mut logs, &line);
+    }
+
+    if let Err(error) = ready {
+        process.kill(true);
+        state.started_comfy = None;
+        let log_tail = tail(&logs, 4);
+        let detail = if log_tail.is_empty() {
+            error.to_string()
+        } else {
+            format!("{error} - {log_tail}")
+        };
+        return Err(EngineError::ComfyLoad { detail });
+    }
+
+    let value = refresh_comfy(client, &url, &dir_text, state, cache, request.now_ms).await;
+    Ok(ComfyStartOutcome {
+        settings_patch: Some(json!({ "comfy": { "url": url, "dir": dir_text } })),
+        comfy: value,
+    })
+}
+
+/// `stopEngine()`: erst SIGTERM und bis zu 3 s warten, dann SIGKILL.
+///
+/// Der gestartete ComfyUI-Prozess bekommt kein Warten — im Original setzt ein
+/// Timer nach 3 s das SIGKILL.
+pub async fn stop_engine(
+    state: &mut ImageServiceState,
+    spawner: &dyn EngineSpawner,
+    cache: &mut ComfyCache,
+    grace: Duration,
+) -> bool {
+    let engine = state.engine.child.take();
+    state.engine.state = EngineRunState::Stopped;
+
+    if let Some(process) = engine.and_then(|id| spawner.process(id)) {
+        if !process.killed() {
+            process.kill(false);
+            let started = Instant::now();
+            while !process.is_exited() && started.elapsed() < grace {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !process.is_exited() {
+                process.kill(true);
+            }
+        }
+    }
+
+    if let Some(process) = proc_id(&state.started_comfy).and_then(|id| spawner.process(id)) {
+        if !process.killed() {
+            process.kill(false);
+            let process = Arc::clone(&process);
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                if !process.killed() {
+                    process.kill(true);
+                }
+            });
+        }
+    }
+
+    state.started_comfy = None;
+    state.engine = EngineState::default();
+    cache.clear();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_logic::GpuInfo;
+    use std::io::Write;
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /* ------------------------------ Hilfen ------------------------------ */
+
+    /// Frisches Arbeitsverzeichnis je Test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mh-image-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("Arbeitsverzeichnis");
+        dir
+    }
+
+    /// Bild-Einstellungen mit Ordnern unter `root`.
+    fn settings_for(root: &Path) -> ImageSettings {
+        image_service::image_settings(
+            &json!({
+                "images": {
+                    "paths": {
+                        "modelsDir": root.join("models").to_string_lossy(),
+                        "backendsDir": root.join("backends").to_string_lossy(),
+                        "imagesDir": root.join("images").to_string_lossy(),
+                    },
+                    "comfy": { "url": "http://127.0.0.1:8188", "dir": "" },
+                }
+            }),
+            root,
+        )
+    }
+
+    fn hardware() -> HwInfo {
+        HwInfo {
+            gpus: vec![GpuInfo {
+                name: Some("RTX 4090".to_string()),
+                vendor: Some("NVIDIA".to_string()),
+                vram_gb: Some(24.0),
+            }],
+            total_mem_gb: Some(32.0),
+            platform: Some("linux".to_string()),
+            arch: Some("x64".to_string()),
+        }
+    }
+
+    /// Kurze Fristen, damit Zeitueberschreitungen nicht real 15 Minuten dauern.
+    fn fast_timings() -> EngineTimings {
+        EngineTimings {
+            wait_timeout: Duration::from_millis(250),
+            poll: Duration::from_millis(20),
+            poll_timeout: Duration::from_millis(200),
+            stop_grace: Duration::from_millis(50),
+        }
+    }
+
+    /// Tests, die einen freien Port belegen, laufen nacheinander.
+    ///
+    /// `free_port` bindet und schliesst den Port sofort; ohne diese Sperre
+    /// koennten zwei parallele Tests denselben Port erhalten.
+    async fn port_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    }
+
+    /* --------------------------- Testserver ----------------------------- */
+
+    struct TestServer {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestServer {
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        head.push_str("\r\n");
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// Liest Kopf und Koerper einer Anfrage (Content-Length beachtet).
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    buf.extend_from_slice(&chunk[..read]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_string();
+        let lower = head.to_ascii_lowercase();
+        if let Some(pos) = lower.find("content-length:") {
+            let value = lower[pos + "content-length:".len()..]
+                .split("\r\n")
+                .next()
+                .unwrap_or("0")
+                .trim()
+                .to_string();
+            let length: usize = value.parse().unwrap_or(0);
+            let header_end = head.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
+            let mut have = buf.len().saturating_sub(header_end);
+            while have < length {
+                match socket.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        buf.extend_from_slice(&chunk[..read]);
+                        have += read;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn spawn_server<H>(handler: H) -> TestServer
+    where
+        H: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let head = read_request(&mut socket).await;
+                seen.lock().unwrap().push(head.clone());
+                let _ = socket.write_all(&handler(&head)).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        TestServer {
+            base: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    /// Server, der jede Anfrage mit 2xx und `{}` beantwortet (auf festem Port).
+    fn serve_forever(port: u16) {
+        let listener = StdTcpListener::bind(("127.0.0.1", port)).expect("Engine-Port");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = b"{}";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
+
+    /* -------------------------- Fake-Prozesse --------------------------- */
+
+    struct FakeProcess {
+        id: u64,
+        /// Reihenfolge der Kill-Aufrufe: `false` = SIGTERM, `true` = SIGKILL.
+        orders: Mutex<Vec<bool>>,
+        exited: AtomicBool,
+        logs: Mutex<Vec<String>>,
+        exit_on_term: bool,
+    }
+
+    impl FakeProcess {
+        fn orders(&self) -> Vec<bool> {
+            self.orders.lock().unwrap().clone()
+        }
+    }
+
+    impl EngineProcess for FakeProcess {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn killed(&self) -> bool {
+            !self.orders.lock().unwrap().is_empty()
+        }
+
+        fn is_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        fn kill(&self, force: bool) {
+            self.orders.lock().unwrap().push(force);
+            if force || self.exit_on_term {
+                self.exited.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn drain_logs(&self) -> Vec<String> {
+            std::mem::take(&mut *self.logs.lock().unwrap())
+        }
+    }
+
+    struct FakeSpawner {
+        requests: Mutex<Vec<SpawnRequest>>,
+        processes: Mutex<HashMap<u64, Arc<FakeProcess>>>,
+        next_id: AtomicU64,
+        serve: bool,
+        exit_on_term: bool,
+        initial_logs: Vec<String>,
+        spawn_error: Option<String>,
+    }
+
+    impl FakeSpawner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::empty())
+        }
+
+        /// Startet zusaetzlich einen echten HTTP-Server auf dem Engine-Port.
+        fn serving(logs: Vec<String>) -> Arc<Self> {
+            Arc::new(Self {
+                serve: true,
+                initial_logs: logs,
+                ..Self::empty()
+            })
+        }
+
+        fn empty() -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                processes: Mutex::new(HashMap::new()),
+                next_id: AtomicU64::new(1),
+                serve: false,
+                exit_on_term: true,
+                initial_logs: Vec::new(),
+                spawn_error: None,
+            }
+        }
+
+        fn requests(&self) -> Vec<SpawnRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    /// Port aus den Argumenten (`--listen-port`/`--port`).
+    fn port_from_args(args: &[String]) -> Option<u16> {
+        for (index, arg) in args.iter().enumerate() {
+            if arg == "--listen-port" || arg == "--port" {
+                return args.get(index + 1).and_then(|value| value.parse().ok());
+            }
+        }
+        None
+    }
+
+    impl EngineSpawner for FakeSpawner {
+        fn spawn(&self, request: &SpawnRequest) -> Result<Arc<dyn EngineProcess>, String> {
+            if let Some(message) = &self.spawn_error {
+                return Err(message.clone());
+            }
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let process = Arc::new(FakeProcess {
+                id,
+                orders: Mutex::new(Vec::new()),
+                exited: AtomicBool::new(false),
+                logs: Mutex::new(self.initial_logs.clone()),
+                exit_on_term: self.exit_on_term,
+            });
+            self.requests.lock().unwrap().push(request.clone());
+            self.processes
+                .lock()
+                .unwrap()
+                .insert(id, Arc::clone(&process));
+            if self.serve {
+                if let Some(port) = port_from_args(&request.args) {
+                    serve_forever(port);
+                }
+            }
+            Ok(process)
+        }
+
+        fn process(&self, id: u64) -> Option<Arc<dyn EngineProcess>> {
+            let processes = self.processes.lock().unwrap();
+            let process = processes.get(&id).cloned()?;
+            Some(process as Arc<dyn EngineProcess>)
+        }
+    }
+
+    /* ------------------------------ HTTP -------------------------------- */
+
+    #[tokio::test]
+    async fn http_json_liefert_geparste_antwort() {
+        let server =
+            spawn_server(|_| response("200 OK", br#"{"system":{"comfyui_version":3001}}"#)).await;
+        let value = http_json(
+            &http_client(),
+            &server.url("/system_stats"),
+            &RequestOptions::default(),
+        )
+        .await
+        .expect("JSON");
+        assert_eq!(value.pointer("/system/comfyui_version"), Some(&json!(3001)));
+    }
+
+    #[tokio::test]
+    async fn http_json_meldet_status_und_fehlerdetail() {
+        let server =
+            spawn_server(|_| response("500 Internal Server Error", br#"{"error":"kaputt"}"#)).await;
+        let error = http_json(
+            &http_client(),
+            &server.url("/x"),
+            &RequestOptions::default(),
+        )
+        .await
+        .expect_err("500 ist ein Fehler");
+        assert_eq!(
+            error,
+            EngineError::Http {
+                status: 500,
+                detail: "kaputt".to_string()
+            }
+        );
+        assert_eq!(error.to_string(), "HTTP 500: kaputt");
+        assert_eq!(error.code(), None);
+    }
+
+    #[tokio::test]
+    async fn http_json_liefert_null_bei_kaputtem_json() {
+        let server = spawn_server(|_| response("200 OK", b"kein json")).await;
+        let value = http_json(
+            &http_client(),
+            &server.url("/x"),
+            &RequestOptions::default(),
+        )
+        .await
+        .expect("JSON");
+        assert_eq!(value, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn request_endet_mit_zeitueberschreitung() {
+        // Server nimmt an, antwortet aber nie.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(socket);
+            }
+        });
+        let options = RequestOptions {
+            timeout: Some(Duration::from_millis(120)),
+            ..RequestOptions::default()
+        };
+        let error = request(&http_client(), &format!("http://{addr}/langsam"), &options)
+            .await
+            .expect_err("Frist muss greifen");
+        assert_eq!(error, EngineError::Timeout { last: None });
+        assert_eq!(error.code(), Some("img.error.timeout"));
+    }
+
+    #[tokio::test]
+    async fn request_schickt_json_koerper_und_header() {
+        let server = spawn_server(|_| response("200 OK", b"{}")).await;
+        let options = RequestOptions {
+            method: Some("POST".to_string()),
+            body: Some(json!({ "prompt": "hallo" })),
+            ..RequestOptions::default()
+        };
+        request(&http_client(), &server.url("/prompt"), &options)
+            .await
+            .expect("POST");
+        let head = server.requests().remove(0);
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.starts_with("post /prompt"));
+        assert!(lower.contains("content-type: application/json"));
+        assert!(head.contains(r#"{"prompt":"hallo"}"#));
+    }
+
+    #[tokio::test]
+    async fn http_buffer_liefert_bytes_und_laenge() {
+        let server = spawn_server(|_| response("200 OK", b"\x89PNG")).await;
+        let buffer = http_buffer(
+            &http_client(),
+            &server.url("/img"),
+            &RequestOptions::default(),
+        )
+        .await
+        .expect("Bytes");
+        assert_eq!(buffer.bytes, b"\x89PNG");
+        assert_eq!(buffer.length, 4);
+    }
+
+    #[tokio::test]
+    async fn http_buffer_meldet_status_mit_link() {
+        let server = spawn_server(|_| response("404 Not Found", b"")).await;
+        let link = server.url("/fehlt");
+        let error = http_buffer(&http_client(), &link, &RequestOptions::default())
+            .await
+            .expect_err("404 ist ein Fehler");
+        assert_eq!(
+            error,
+            EngineError::HttpLink {
+                status: 404,
+                link: link.clone()
+            }
+        );
+        assert_eq!(error.to_string(), format!("HTTP 404 {link}"));
+    }
+
+    /* ------------------------------ Comfy ------------------------------- */
+
+    #[test]
+    fn checkpoint_namen_lesen_verschachtelte_liste() {
+        let info = json!({
+            "CheckpointLoaderSimple": {
+                "input": { "required": { "ckpt_name": [["a.safetensors", "unter/b.ckpt"]] } }
+            }
+        });
+        assert_eq!(
+            checkpoint_names(&info),
+            vec!["a.safetensors".to_string(), "unter/b.ckpt".to_string()]
+        );
+    }
+
+    #[test]
+    fn checkpoint_namen_verwerfen_leere_und_none() {
+        let info = json!({
+            "CheckpointLoaderSimple": {
+                "input": { "required": { "ckpt_name": [["", "None", "echt.ckpt"]] } }
+            }
+        });
+        assert_eq!(checkpoint_names(&info), vec!["echt.ckpt".to_string()]);
+        // Fremde Form (kein Feld) ⇒ leere Liste.
+        assert!(checkpoint_names(&json!({"CheckpointLoaderSimple": {}})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn comfy_probe_liefert_online_version_und_checkpoints() {
+        let server = spawn_server(|head| {
+            if head.starts_with("GET /object_info/CheckpointLoaderSimple") {
+                response(
+                    "200 OK",
+                    br#"{"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["sdxl.safetensors"]]}}}}"#,
+                )
+            } else {
+                response("200 OK", br#"{"system":{"comfyui_version":3001}}"#)
+            }
+        })
+        .await;
+        let mut cache = ComfyCache::default();
+        let value = comfy_probe(
+            &http_client(),
+            &server.base,
+            "/opt/comfy",
+            false,
+            &mut cache,
+            1_000.0,
+        )
+        .await;
+        assert!(value.online);
+        assert_eq!(value.version.as_deref(), Some("3001"));
+        assert_eq!(value.checkpoints, vec!["sdxl.safetensors".to_string()]);
+        assert_eq!(value.dir, "/opt/comfy");
+        assert_eq!(value.error, None);
+        assert_eq!(cache.url, server.base);
+        assert_eq!(cache.at, 1_000.0);
+    }
+
+    #[tokio::test]
+    async fn comfy_probe_nutzt_zwischenspeicher_bis_acht_sekunden() {
+        let server = spawn_server(|_| response("200 OK", br#"{"system":{}}"#)).await;
+        let mut cache = ComfyCache::default();
+        let client = http_client();
+        comfy_probe(&client, &server.base, "", false, &mut cache, 1_000.0).await;
+        let after_first = server.requests().len();
+        assert_eq!(after_first, 2, "system_stats und object_info");
+        // Innerhalb der 8 s: kein neuer Aufruf.
+        comfy_probe(&client, &server.base, "", false, &mut cache, 5_000.0).await;
+        assert_eq!(server.requests().len(), after_first);
+        // Nach 8 s: wieder sondieren.
+        comfy_probe(&client, &server.base, "", false, &mut cache, 9_001.0).await;
+        assert_eq!(server.requests().len(), after_first + 2);
+        // `force` ignoriert den Zwischenspeicher sofort.
+        comfy_probe(&client, &server.base, "", true, &mut cache, 9_002.0).await;
+        assert_eq!(server.requests().len(), after_first + 4);
+    }
+
+    #[tokio::test]
+    async fn comfy_probe_meldet_offline_mit_fehlertext() {
+        // Port 1 ist lokal geschlossen: Verbindung scheitert sofort.
+        let mut cache = ComfyCache::default();
+        let value = comfy_probe(
+            &http_client(),
+            "http://127.0.0.1:1",
+            "",
+            false,
+            &mut cache,
+            1.0,
+        )
+        .await;
+        assert!(!value.online);
+        assert!(value.checkpoints.is_empty());
+        assert!(value.error.as_deref().is_some_and(|text| !text.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn comfy_probe_ohne_url_bleibt_offline_ohne_fehler() {
+        let mut cache = ComfyCache::default();
+        let value = comfy_probe(&http_client(), "  ", "/opt/comfy", false, &mut cache, 1.0).await;
+        assert!(!value.online);
+        assert_eq!(value.error, Some(String::new()));
+        assert_eq!(value.url, "");
+        assert_eq!(value.dir, "/opt/comfy");
+    }
+
+    #[tokio::test]
+    async fn comfy_checkpoints_liefert_leere_liste_bei_fehler() {
+        let server = spawn_server(|_| response("500 Internal Server Error", b"{}")).await;
+        assert!(comfy_checkpoints(&http_client(), &server.base)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_comfy_normalisiert_url_und_liefert_patch() {
+        let server =
+            spawn_server(|_| response("200 OK", br#"{"system":{"comfyui_version":3001}}"#)).await;
+        let root = scratch("check-comfy");
+        let settings = settings_for(&root);
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let raw = format!("{}/", server.base);
+        let outcome = check_comfy(
+            &http_client(),
+            &mut state,
+            &settings,
+            Some(&raw),
+            &mut cache,
+            1_000.0,
+        )
+        .await
+        .expect("gültige URL");
+        assert_eq!(outcome.comfy.url, server.base);
+        assert!(outcome.comfy.online);
+        assert_eq!(
+            outcome.settings_patch,
+            json!({ "comfy": { "url": server.base } })
+        );
+        assert_eq!(state.comfy, outcome.comfy);
+    }
+
+    #[tokio::test]
+    async fn comfy_checkpoints_list_ignoriert_nicht_http_url() {
+        let root = scratch("comfy-list");
+        let mut settings = settings_for(&root);
+        settings.comfy.url = "ftp://beispiel".to_string();
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let list =
+            comfy_checkpoints_list(&http_client(), &mut state, &settings, &mut cache, 1.0).await;
+        assert!(list.is_empty());
+    }
+
+    /* ------------------------- Logs, Token, Env ------------------------- */
+
+    #[test]
+    fn push_engine_log_kappt_leere_zeilen_und_laenge() {
+        let mut logs = Vec::new();
+        push_engine_log(&mut logs, "   ");
+        assert!(logs.is_empty());
+        push_engine_log(&mut logs, &"x".repeat(900));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].chars().count(), MAX_LOG_CHARS);
+        push_engine_log(&mut logs, "  Modell geladen  ");
+        assert_eq!(logs[1], "Modell geladen");
+    }
+
+    #[test]
+    fn push_engine_log_haelt_den_ring_bei_300_zeilen() {
+        let mut logs = Vec::new();
+        for index in 0..320 {
+            push_engine_log(&mut logs, &format!("Zeile {index}"));
+        }
+        assert_eq!(logs.len(), MAX_LOG_LINES);
+        assert_eq!(logs.first().map(String::as_str), Some("Zeile 20"));
+        assert_eq!(logs.last().map(String::as_str), Some("Zeile 319"));
+    }
+
+    #[test]
+    fn push_comfy_log_haelt_120_zeilen() {
+        let mut logs = Vec::new();
+        for index in 0..130 {
+            push_comfy_log(&mut logs, &format!("Comfy {index} {}", "y".repeat(400)));
+        }
+        assert_eq!(logs.len(), COMFY_LOG_LINES);
+        assert_eq!(logs[0].chars().count(), COMFY_LOG_CHARS);
+        assert!(logs[0].starts_with("Comfy 10 "));
+    }
+
+    #[test]
+    fn random_token_liefert_hex_der_geforderten_laenge() {
+        let token = random_token(8);
+        assert_eq!(token.len(), 16);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(random_token(3).len(), 6);
+        assert_ne!(random_token(8), random_token(8));
+    }
+
+    #[test]
+    fn engine_env_setzt_den_bibliothekspfad_je_plattform() {
+        let inherited = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("LD_LIBRARY_PATH".to_string(), "/alt".to_string()),
+            ("DYLD_LIBRARY_PATH".to_string(), "/alt-mac".to_string()),
+        ];
+        let binary = Path::new("/opt/backend/sd-server");
+
+        let linux = engine_env("linux", binary, &inherited);
+        assert_eq!(
+            linux
+                .iter()
+                .find(|(key, _)| key == "LD_LIBRARY_PATH")
+                .map(|(_, value)| value.as_str()),
+            Some("/opt/backend:/alt")
+        );
+
+        let mac = engine_env("darwin", binary, &inherited);
+        assert_eq!(
+            mac.iter()
+                .find(|(key, _)| key == "DYLD_LIBRARY_PATH")
+                .map(|(_, value)| value.as_str()),
+            Some("/opt/backend:/alt-mac")
+        );
+
+        let windows = engine_env("win32", binary, &inherited);
+        assert_eq!(
+            windows
+                .iter()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value.as_str()),
+            Some("/opt/backend;/usr/bin")
+        );
+    }
+
+    #[test]
+    fn find_python_bevorzugt_die_venv_im_ordner() {
+        let root = scratch("find-python");
+        let venv = root.join("venv").join("bin");
+        std::fs::create_dir_all(&venv).expect("venv");
+        let python = venv.join("python");
+        std::fs::write(&python, "").expect("python");
+        let main = root.join("main.py");
+        std::fs::write(&main, "").expect("main");
+
+        assert_eq!(
+            find_python("linux", &root, &main),
+            Some(python.to_string_lossy().to_string())
+        );
+    }
+
+    #[test]
+    fn find_python_faellt_auf_den_system_python_zurueck() {
+        let root = scratch("find-python-leer");
+        let main = root.join("main.py");
+        std::fs::write(&main, "").expect("main");
+        assert_eq!(
+            find_python("linux", &root, &main),
+            Some("python3".to_string())
+        );
+        assert_eq!(
+            find_python("win32", &root, &main),
+            Some("python".to_string())
+        );
+    }
+
+    /* ----------------------------- wait_http ---------------------------- */
+
+    #[tokio::test]
+    async fn wait_http_bricht_ab_wenn_die_engine_verschwindet() {
+        let error = wait_http(
+            &http_client(),
+            "http://127.0.0.1:1/x",
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            || false,
+        )
+        .await
+        .expect_err("abgebrochen");
+        assert_eq!(error, EngineError::Aborted);
+        assert_eq!(error.code(), Some("img.error.aborted"));
+    }
+
+    #[tokio::test]
+    async fn wait_http_meldet_zeitueberschreitung_mit_letztem_fehler() {
+        let error = wait_http(
+            &http_client(),
+            "http://127.0.0.1:1/x",
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            || true,
+        )
+        .await
+        .expect_err("kein Server");
+        match error {
+            EngineError::Timeout { last: Some(last) } => assert!(!last.is_empty()),
+            other => panic!("erwartet Timeout mit letztem Fehler, war {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_http_wartet_bis_der_server_antwortet() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let server = spawn_server(move |_| {
+            let seen = counter.fetch_add(1, Ordering::SeqCst);
+            if seen < 2 {
+                response("503 Service Unavailable", b"")
+            } else {
+                response("200 OK", b"{}")
+            }
+        })
+        .await;
+        wait_http(
+            &http_client(),
+            &server.url("/system_stats"),
+            Duration::from_millis(2_000),
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+            || true,
+        )
+        .await
+        .expect("Server antwortet irgendwann");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "zwei 503, dann 200");
+    }
+
+    /* ------------------------------ start_sd ---------------------------- */
+
+    fn sd_fixture(root: &Path) -> (ImageSettings, Vec<Value>) {
+        let settings = settings_for(root);
+        let model_dir = settings.paths.models_dir.join("sd-1.5");
+        std::fs::create_dir_all(&model_dir).expect("Modellordner");
+        std::fs::write(model_dir.join("v1-5-pruned-emaonly.safetensors"), "x").expect("Modell");
+        let server_path = root.join("backends").join("sd-cpp").join("sd-server");
+        let installed = vec![json!({
+            "id": "sd-cpp",
+            "serverPath": server_path.to_string_lossy(),
+        })];
+        (settings, installed)
+    }
+
+    #[tokio::test]
+    async fn start_sd_meldet_fehlende_engine() {
+        let root = scratch("sd-ohne-engine");
+        let (settings, _) = sd_fixture(&root);
+        let spawner = FakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let request = SdStartRequest {
+            model_id: "sd-1.5",
+            settings: &settings,
+            hardware: Some(&hardware()),
+            installed: &[],
+            cpu_count: 8,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let error = start_sd(&mut state, &request, spawner.as_ref(), &http_client())
+            .await
+            .expect_err("Engine fehlt");
+        assert_eq!(
+            error,
+            SdStartError::EngineMissing {
+                id: "stable-diffusion.cpp".to_string()
+            }
+        );
+        assert_eq!(error.code(), Some("img.error.engineMissing"));
+        assert_eq!(error.to_string(), "Engine fehlt: stable-diffusion.cpp");
+    }
+
+    #[tokio::test]
+    async fn start_sd_meldet_fehlendes_modell() {
+        let root = scratch("sd-ohne-modell");
+        let (settings, installed) = sd_fixture(&root);
+        std::fs::remove_file(
+            settings
+                .paths
+                .models_dir
+                .join("sd-1.5")
+                .join("v1-5-pruned-emaonly.safetensors"),
+        )
+        .expect("Modell entfernen");
+        let spawner = FakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let request = SdStartRequest {
+            model_id: "sd-1.5",
+            settings: &settings,
+            hardware: Some(&hardware()),
+            installed: &installed,
+            cpu_count: 8,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let error = start_sd(&mut state, &request, spawner.as_ref(), &http_client())
+            .await
+            .expect_err("Modell fehlt");
+        assert_eq!(error.code(), Some("img.error.modelMissing"));
+    }
+
+    #[tokio::test]
+    async fn start_sd_spawnt_mit_argumenten_und_env() {
+        let _guard = port_guard().await;
+        let root = scratch("sd-start");
+        let (settings, installed) = sd_fixture(&root);
+        let spawner = FakeSpawner::serving(vec!["Modell wird geladen".to_string()]);
+        let mut state = ImageServiceState::default();
+        let request = SdStartRequest {
+            model_id: "sd-1.5",
+            settings: &settings,
+            hardware: Some(&hardware()),
+            installed: &installed,
+            cpu_count: 8,
+            platform: "linux",
+            now_ms: 1_700_000_000_000.0,
+            timings: fast_timings(),
+        };
+        let outcome = start_sd(&mut state, &request, spawner.as_ref(), &http_client())
+            .await
+            .expect("Start");
+        let SdStartOutcome::Ready { settings_patch } = outcome else {
+            panic!("Engine sollte laufen, Zustand: {:?}", state.engine);
+        };
+
+        let spawn_request = spawner.requests().remove(0);
+        let server_path = root.join("backends").join("sd-cpp").join("sd-server");
+        assert_eq!(spawn_request.program, server_path.to_string_lossy());
+        assert_eq!(
+            spawn_request.cwd,
+            server_path.parent().map(Path::to_path_buf)
+        );
+        assert_eq!(spawn_request.args[0], "-m");
+        assert_eq!(
+            spawn_request.args[1],
+            settings
+                .paths
+                .models_dir
+                .join("sd-1.5")
+                .join("v1-5-pruned-emaonly.safetensors")
+                .to_string_lossy()
+        );
+        assert!(spawn_request
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--listen-ip", "127.0.0.1"]));
+        assert!(spawn_request
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--threads", "7"]));
+        let port = port_from_args(&spawn_request.args).expect("Port");
+        assert_eq!(state.engine.port, Some(port));
+        assert_eq!(state.engine.url, Some(format!("http://127.0.0.1:{port}")));
+        assert_eq!(state.engine.state, EngineRunState::Running);
+        assert_eq!(state.engine.phase.as_deref(), Some("ready"));
+        assert_eq!(state.engine.engine_id.as_deref(), Some("sd-cpp"));
+        assert_eq!(state.engine.model_id.as_deref(), Some("sd-1.5"));
+        assert_eq!(state.engine.started_at, Some(1_700_000_000_000.0));
+        assert!(state.engine.child.is_some());
+        assert_eq!(state.engine.logs, vec!["Modell wird geladen".to_string()]);
+        // Bibliothekspfad des Backends steht vorne.
+        let ld = spawn_request
+            .env
+            .iter()
+            .find(|(key, _)| key == "LD_LIBRARY_PATH")
+            .map(|(_, value)| value.clone())
+            .expect("LD_LIBRARY_PATH");
+        assert!(ld.starts_with(&format!("{}:", root.join("backends/sd-cpp").display())));
+        // Patch für saveImageSettings.
+        assert_eq!(settings_patch["engineId"], json!("sd-cpp"));
+        assert_eq!(settings_patch["modelId"], json!("sd-1.5"));
+        assert!(settings_patch.get("workflowId").is_some());
+    }
+
+    #[tokio::test]
+    async fn start_sd_setzt_fehlerzustand_bei_zeitueberschreitung() {
+        let _guard = port_guard().await;
+        let root = scratch("sd-timeout");
+        let (settings, installed) = sd_fixture(&root);
+        let spawner = FakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let request = SdStartRequest {
+            model_id: "sd-1.5",
+            settings: &settings,
+            hardware: Some(&hardware()),
+            installed: &installed,
+            cpu_count: 4,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let outcome = start_sd(&mut state, &request, spawner.as_ref(), &http_client())
+            .await
+            .expect("Start endet im Zustand");
+        let SdStartOutcome::Failed { error } = outcome else {
+            panic!("Engine sollte scheitern");
+        };
+        assert!(error.starts_with("Zeitüberschreitung."));
+        assert_eq!(state.engine.state, EngineRunState::Error);
+        assert_eq!(state.engine.error.as_deref(), Some(error.as_str()));
+        assert_eq!(state.engine.child, None);
+        let process = spawner
+            .processes
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .expect("Prozess");
+        assert_eq!(process.orders(), vec![true], "SIGKILL nach der Frist");
+    }
+
+    /* -------------------------- start_comfy_local ----------------------- */
+
+    fn comfy_dir(root: &Path) -> PathBuf {
+        let dir = root.join("ComfyUI-portable");
+        std::fs::create_dir_all(dir.join("venv").join("bin")).expect("venv");
+        std::fs::write(dir.join("main.py"), "").expect("main.py");
+        std::fs::write(dir.join("venv").join("bin").join("python"), "").expect("python");
+        dir
+    }
+
+    #[tokio::test]
+    async fn start_comfy_local_meldet_ungueltigen_ordner() {
+        let root = scratch("comfy-ordner");
+        let settings = settings_for(&root);
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let request = ComfyStartRequest {
+            settings: &settings,
+            dir_input: Some(""),
+            cwd: &root,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let error = start_comfy_local(
+            &mut state,
+            &request,
+            FakeSpawner::new().as_ref(),
+            &http_client(),
+            &mut cache,
+        )
+        .await
+        .expect_err("leerer Ordner");
+        assert_eq!(error, EngineError::ComfyDir);
+        assert_eq!(error.code(), Some("img.error.comfyDir"));
+    }
+
+    #[tokio::test]
+    async fn start_comfy_local_meldet_ordner_ohne_main_py() {
+        let root = scratch("comfy-ohne-main");
+        let dir = root.join("leer");
+        std::fs::create_dir_all(&dir).expect("Ordner");
+        let settings = settings_for(&root);
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let request = ComfyStartRequest {
+            settings: &settings,
+            dir_input: Some(&dir.to_string_lossy()),
+            cwd: &root,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let error = start_comfy_local(
+            &mut state,
+            &request,
+            FakeSpawner::new().as_ref(),
+            &http_client(),
+            &mut cache,
+        )
+        .await
+        .expect_err("main.py fehlt");
+        assert_eq!(error, EngineError::ComfyDir);
+    }
+
+    #[tokio::test]
+    async fn start_comfy_local_spawnt_mit_port_und_output() {
+        let _guard = port_guard().await;
+        let root = scratch("comfy-start");
+        let dir = comfy_dir(&root);
+        let settings = settings_for(&root);
+        let spawner = FakeSpawner::serving(vec!["Comfy startet".to_string()]);
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let request = ComfyStartRequest {
+            settings: &settings,
+            dir_input: Some(&dir.to_string_lossy()),
+            cwd: &root,
+            platform: "linux",
+            now_ms: 1_700_000_000_000.0,
+            timings: fast_timings(),
+        };
+        let outcome = start_comfy_local(
+            &mut state,
+            &request,
+            spawner.as_ref(),
+            &http_client(),
+            &mut cache,
+        )
+        .await
+        .expect("Start");
+
+        let spawn_request = spawner.requests().remove(0);
+        assert_eq!(
+            spawn_request.program,
+            dir.join("venv")
+                .join("bin")
+                .join("python")
+                .to_string_lossy()
+        );
+        assert_eq!(spawn_request.args[0], dir.join("main.py").to_string_lossy());
+        assert!(spawn_request
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--listen", "127.0.0.1"]));
+        let port = port_from_args(&spawn_request.args).expect("Port");
+        assert_eq!(
+            spawn_request
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--output-directory")
+                .map(|pair| pair[1].clone()),
+            Some(
+                settings
+                    .paths
+                    .images_dir
+                    .join("comfy")
+                    .to_string_lossy()
+                    .to_string()
+            )
+        );
+        assert_eq!(spawn_request.cwd, Some(dir.clone()));
+
+        let url = format!("http://127.0.0.1:{port}");
+        assert_eq!(outcome.comfy.url, url);
+        assert!(outcome.comfy.online);
+        assert_eq!(state.comfy.url, url);
+        assert_eq!(state.comfy.dir, dir.to_string_lossy());
+        assert!(state.started_comfy.is_some());
+        let patch = outcome.settings_patch.expect("Patch nach Start");
+        assert_eq!(
+            patch,
+            json!({ "comfy": { "url": url, "dir": dir.to_string_lossy() } })
+        );
+    }
+
+    #[tokio::test]
+    async fn start_comfy_local_meldet_comfyload_bei_zeitueberschreitung() {
+        let _guard = port_guard().await;
+        let root = scratch("comfy-timeout");
+        let dir = comfy_dir(&root);
+        let settings = settings_for(&root);
+        // Kein Server auf dem Port, aber eine Logzeile fuer den Fehlerauszug.
+        let spawner = Arc::new(FakeSpawner {
+            initial_logs: vec!["RuntimeError: kein CUDA".to_string()],
+            ..FakeSpawner::empty()
+        });
+        let mut state = ImageServiceState::default();
+        let mut cache = ComfyCache::default();
+        let request = ComfyStartRequest {
+            settings: &settings,
+            dir_input: Some(&dir.to_string_lossy()),
+            cwd: &root,
+            platform: "linux",
+            now_ms: 1.0,
+            timings: fast_timings(),
+        };
+        let error = start_comfy_local(
+            &mut state,
+            &request,
+            spawner.as_ref(),
+            &http_client(),
+            &mut cache,
+        )
+        .await
+        .expect_err("ComfyUI antwortet nicht");
+        match error {
+            EngineError::ComfyLoad { detail } => {
+                assert!(detail.starts_with("Zeitüberschreitung."));
+                assert!(detail.contains("RuntimeError: kein CUDA"));
+            }
+            other => panic!("erwartet ComfyLoad, war {other:?}"),
+        }
+        assert!(state.started_comfy.is_none());
+        let process = spawner
+            .processes
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .expect("Prozess");
+        assert_eq!(process.orders(), vec![true], "SIGKILL nach der Frist");
+    }
+
+    /* ----------------------------- stopEngine --------------------------- */
+
+    #[tokio::test]
+    async fn stop_engine_beendet_engine_und_raeumt_zustand() {
+        let spawner = FakeSpawner::new();
+        spawner
+            .spawn(&SpawnRequest {
+                program: "sd-server".to_string(),
+                args: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
+            })
+            .expect("Spawn");
+        let process = spawner
+            .processes
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .expect("Prozess");
+        let mut state = ImageServiceState::default();
+        state.engine = EngineState {
+            state: EngineRunState::Running,
+            engine_id: Some("sd-cpp".to_string()),
+            child: Some(process.id()),
+            ..EngineState::default()
+        };
+        let mut cache = ComfyCache {
+            at: 1.0,
+            url: "http://127.0.0.1:8188".to_string(),
+            value: Some(ComfyState::default()),
+        };
+        assert!(
+            stop_engine(
+                &mut state,
+                spawner.as_ref(),
+                &mut cache,
+                Duration::from_millis(50)
+            )
+            .await
+        );
+        assert_eq!(state.engine, EngineState::default());
+        assert!(state.started_comfy.is_none());
+        assert_eq!(cache, ComfyCache::default());
+        assert_eq!(process.orders(), vec![false], "nur SIGTERM, Prozess endet");
+    }
+
+    #[tokio::test]
+    async fn stop_engine_erzwingt_sigkill_nach_der_frist() {
+        let spawner = Arc::new(FakeSpawner {
+            exit_on_term: false,
+            ..FakeSpawner::empty()
+        });
+        spawner
+            .spawn(&SpawnRequest {
+                program: "sd-server".to_string(),
+                args: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
+            })
+            .expect("Spawn");
+        let process = spawner
+            .processes
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .expect("Prozess");
+        let mut state = ImageServiceState::default();
+        state.engine = EngineState {
+            state: EngineRunState::Running,
+            child: Some(process.id()),
+            ..EngineState::default()
+        };
+        let mut cache = ComfyCache::default();
+        stop_engine(
+            &mut state,
+            spawner.as_ref(),
+            &mut cache,
+            Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(process.orders(), vec![false, true]);
+        assert!(process.is_exited());
+    }
+}

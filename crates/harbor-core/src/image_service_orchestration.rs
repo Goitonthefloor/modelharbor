@@ -90,6 +90,10 @@ pub struct EngineState {
     pub logs: Vec<String>,
     pub started_at: Option<f64>,
     pub phase: Option<String>,
+    /// Griff des laufenden Engine-Prozesses (im JS `state.engine.child`).
+    /// Nicht Teil des JSON — die Oberfläche sieht den Handle nicht.
+    #[serde(skip)]
+    pub child: Option<u64>,
 }
 
 impl Default for EngineState {
@@ -105,6 +109,7 @@ impl Default for EngineState {
             logs: Vec::new(),
             started_at: None,
             phase: None,
+            child: None,
         }
     }
 }
@@ -602,6 +607,7 @@ fn running_engine(
     now_ms: f64,
 ) -> EngineState {
     EngineState {
+        child: None,
         state: EngineRunState::Running,
         engine_id: Some(engine_id.to_string()),
         model_id: Some(model_id.to_string()),
@@ -815,6 +821,7 @@ pub fn load_model(request: &LoadModelRequest<'_>) -> Result<LoadOutcome, LoadMod
         engine_id: SD_ENGINE.to_string(),
         model_id: model_id.to_string(),
         engine: EngineState {
+            child: None,
             state: EngineRunState::Loading,
             engine_id: Some(SD_ENGINE.to_string()),
             model_id: Some(model_id.to_string()),
@@ -1447,6 +1454,7 @@ mod tests {
 
     fn loading_engine() -> EngineState {
         EngineState {
+            child: None,
             state: EngineRunState::Loading,
             engine_id: Some(SD_ENGINE.to_string()),
             ..EngineState::default()
@@ -1463,6 +1471,7 @@ mod tests {
         );
         let state = ImageServiceState {
             engine: EngineState {
+                child: None,
                 state: EngineRunState::Running,
                 engine_id: Some("sd-cpp".to_string()),
                 model_id: Some("sdxl-turbo".to_string()),
@@ -1498,6 +1507,7 @@ mod tests {
         let logs: Vec<String> = (0..50).map(|index| format!("zeile-{index}")).collect();
         let state = ImageServiceState {
             engine: EngineState {
+                child: None,
                 logs,
                 state: EngineRunState::Running,
                 ..EngineState::default()
@@ -1532,6 +1542,7 @@ mod tests {
         let settings = settings_at(&data_dir());
         let state = ImageServiceState {
             engine: EngineState {
+                child: None,
                 state: EngineRunState::Running,
                 logs: vec!["step 3/20 - 1.5it/s".to_string()],
                 ..EngineState::default()
@@ -1777,6 +1788,7 @@ mod tests {
 
     /// Statischer „gestoppter" Engine-Zustand für die Request-Fixture.
     static EMPTY_ENGINE: EngineState = EngineState {
+        child: None,
         state: EngineRunState::Stopped,
         engine_id: None,
         model_id: None,
@@ -2177,6 +2189,7 @@ mod tests {
     fn running_sd_state() -> ImageServiceState {
         ImageServiceState {
             engine: EngineState {
+                child: None,
                 state: EngineRunState::Running,
                 engine_id: Some(SD_ENGINE.to_string()),
                 model_id: Some("sdxl-turbo".to_string()),
@@ -2339,6 +2352,7 @@ mod tests {
         let settings = settings_at(&data_dir());
         let mut state = ImageServiceState {
             engine: EngineState {
+                child: None,
                 state: EngineRunState::Running,
                 engine_id: Some(COMFY_ENGINE.to_string()),
                 model_id: Some("ckpt:sd_xl_base_1.0.safetensors".to_string()),
@@ -2386,6 +2400,7 @@ mod tests {
         let settings = settings_at(&data_dir());
         let mut state = ImageServiceState {
             engine: EngineState {
+                child: None,
                 state: EngineRunState::Running,
                 engine_id: Some(NCNN_ENGINE.to_string()),
                 model_id: Some("minimax-h3-ncnn".to_string()),

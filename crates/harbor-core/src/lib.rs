@@ -19,6 +19,7 @@ pub mod gguf;
 pub mod hardware;
 pub mod hf;
 pub mod image_download;
+pub mod image_engine;
 pub mod image_logic;
 pub mod image_service;
 pub mod image_service_orchestration;
