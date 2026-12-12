@@ -2646,6 +2646,37 @@ mod tests {
     }
 
     #[test]
+    fn f5_explicit_vram_from_name_beats_the_table() {
+        // Explizite GB-Angabe im Gerätenamen hat Vorrang vor VRAM_NAMES: die
+        // 16-GB-Variante der RTX 4060 Ti wäre aus der Tabelle 8 GB.
+        assert_eq!(
+            estimate_vram_from_name("NVIDIA GeForce RTX 4060 Ti"),
+            Some(8)
+        );
+        assert_eq!(
+            estimate_vram_from_name("NVIDIA GeForce RTX 4060 Ti 16GB"),
+            Some(16)
+        );
+        assert_eq!(
+            estimate_vram_from_name("NVIDIA GeForce RTX 4070 12GB"),
+            Some(12)
+        );
+        // RX 7600 (Tabelle 8 GB) als 16-GB-Karte meldet ihren echten Speicher.
+        assert_eq!(
+            estimate_vram_from_name("AMD Radeon RX 7600 XT 16GB"),
+            Some(16)
+        );
+        // Die explizite Angabe schlägt auch die Mobil-Tabelle.
+        assert_eq!(
+            estimate_vram_from_name("NVIDIA GeForce RTX 4060 Ti Laptop GPU 16GB"),
+            Some(16)
+        );
+        // Gegenprobe: integrierte Grafik bleibt None — der iGPU-Zweig läuft VOR
+        // der expliziten Angabe (Reihenfolge in estimate_vram_from_name).
+        assert_eq!(estimate_vram_from_name("AMD Radeon Graphics 16GB"), None);
+    }
+
+    #[test]
     fn f5_pick_registry_vram_is_deterministic() {
         // Audit-Beleg: 24-GB- und 8-GB-Eintrag zur selben Karte -> vorher null.
         let doppelt = [
