@@ -14,6 +14,32 @@
 //! 3. **Keine Sonderdateien** — ZIP-Symlinks werden abgelehnt; tar-Links nur,
 //!    wenn sie relativ sind und im Zielordner bleiben. Geräte, FIFOs und
 //!    Hardlinks sind immer Fehler.
+//!
+//! ## Abgleich mit `test/zip-security.test.js`
+//!
+//! | JS-Zusicherung | Rust-Test |
+//! | --- | --- |
+//! | `extractZipSafe entpackt normale Dateien und Verzeichnisse` | `zip_extracts_regular_files` |
+//! | dito, Verzeichniseinträge (`name/`) ohne Datei | `zip_creates_directories_for_directory_entries` |
+//! | `lehnt Pfad-Traversal (../) ab` | `zip_rejects_traversal_and_absolute` |
+//! | `lehnt absolute Pfade ab` | `zip_rejects_traversal_and_absolute` |
+//! | `lehnt Symlink-Einträge ab` (Meldung enthält „Symlink") | `zip_rejects_symlink_entries` (`ArchiveError::Symlink`, Key `error.archiveSymlink`) |
+//! | `lehnt doppelte Slashes mit Aufstieg ab` | `zip_rejects_double_slash_traversal` |
+//!
+//! Zusätzlich abgesichert, weil das Original es nur der Bibliothek überlässt:
+//! nur `Stored`/`Deflate` erlaubt (`zip_allows_deflate_and_rejects_unknown_method`),
+//! Budgets (`zip_enforces_byte_budget_even_with_lying_header`,
+//! `zip_enforces_entry_budget`), leere Pfadsegmente (`zip_rejects_empty_path_segments`),
+//! Ausführbar-Bit statt setuid
+//! (`zip_preserves_executable_bit`), kaputte Archive als `Err` statt Panic
+//! (`corrupt_archives_are_errors_not_panics`) und die Endungs-Auswahl
+//! (`zip_extract_dispatches_on_extension`).
+//!
+//! Abweichung zum JS: dort setzt erst `installBackend` per Namens-Heuristik
+//! (`llama-*`, `.so`) `0o755`. Hier übernimmt [`extract_zip`] das Ausführbar-Bit
+//! des Eintrags selbst (nur `0o111`, nie setuid/setgid/sticky) — dieselbe
+//! Endwirkung, aber ohne Namensraten. tar-Modi bleiben wie im Original beim
+//! Standard-Umask (`preserve_permissions(false)`).
 
 use std::fmt;
 use std::fs::{self, File};
@@ -186,40 +212,56 @@ pub fn extract_zip(
     let mut written = 0u64;
     let mut entries = 0u64;
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(map_zip)?;
+        // Metadaten aus `by_index_raw`: `by_index` baut sofort den Dekompressor
+        // und bricht bei einer fremden Methode (z. B. Bzip2) mit einem
+        // generischen Zip-Fehler ab — dann lässt sich die Methode nicht mehr
+        // benennen und die Meldung wäre „Archiv kaputt" statt
+        // `error.archiveUnsupportedMethod`.
+        let (name, unix_mode, method, declared, is_dir) = {
+            let meta = zip.by_index_raw(index).map_err(map_zip)?;
+            (
+                meta.name().to_string(),
+                meta.unix_mode(),
+                meta.compression(),
+                meta.size(),
+                meta.is_dir(),
+            )
+        };
         entries += 1;
-        let name = entry.name().to_string();
 
         // Symlinks sind im ZIP-Port nicht erlaubt (wie im JS).
-        if is_symlink_mode(entry.unix_mode()) {
+        if is_symlink_mode(unix_mode) {
             return Err(ArchiveError::Symlink { entry: name });
         }
         let dest = join_within(&root, &name)?;
 
-        if entry.is_dir() {
+        if is_dir {
             fs::create_dir_all(&dest)?;
             continue;
         }
 
-        let method = entry.compression();
-        let method_id = compression_id(method);
+        // Nur Store (0) und Deflate (8) — alles andere (Bzip2, AES, …) ablehnen.
         if !matches!(
             method,
             zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
         ) {
-            return Err(ArchiveError::UnsupportedMethod { method: method_id });
+            return Err(ArchiveError::UnsupportedMethod {
+                method: compression_id(method),
+            });
         }
-        // Billige Vorabprüfung gegen die deklarierte Größe …
-        if written.saturating_add(entry.size()) > budget.max_total_bytes {
+        // Billige Prüfung gegen die deklarierte Größe …
+        if written.saturating_add(declared) > budget.max_total_bytes {
             return Err(ArchiveError::too_large(&budget));
         }
 
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        let mut entry = zip.by_index(index).map_err(map_zip)?;
         // … und die harte Prüfung gegen die Bytes, die tatsächlich ankommen.
         let bytes = copy_limited(&mut entry, &dest, written, &budget)?;
         written += bytes;
+        apply_entry_mode(&dest, unix_mode);
     }
 
     Ok(Extracted {
@@ -423,6 +465,24 @@ fn copy_limited<R: Read>(
 fn is_symlink_mode(mode: Option<u32>) -> bool {
     matches!(mode, Some(m) if (m & 0o170000) == 0o120000)
 }
+
+/// Übernimmt aus dem ZIP-Eintrag nur das Ausführbar-Bit, nie setuid/setgid/
+/// sticky (0o7000) oder Gruppen-/Welt-Schreibrecht. Ein `bin/llama-server`
+/// mit Modus `0o100755` ist damit sofort startbar, ein Archiv mit `0o104755`
+/// bekommt kein setuid. Auf Nicht-Unix gibt es keine POSIX-Bits — dort wird
+/// später per `grant_executable` anhand des Namens entschieden.
+#[cfg(unix)]
+fn apply_entry_mode(dest: &Path, mode: Option<u32>) {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = matches!(mode, Some(m) if m & 0o111 != 0);
+    let perms = if executable { 0o755 } else { 0o644 };
+    // Best effort wie im Original: ein chmod-Fehler soll das Entpacken nicht
+    // abbrechen (die Datei ist geschrieben, das Bit ist Komfort).
+    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(perms));
+}
+
+#[cfg(not(unix))]
+fn apply_entry_mode(_dest: &Path, _mode: Option<u32>) {}
 
 #[allow(deprecated)]
 fn compression_id(method: zip::CompressionMethod) -> u16 {
@@ -689,9 +749,134 @@ mod tests {
                 err
             );
             assert!(!dir.join("evil.txt").exists(), "nichts außerhalb angelegt");
+            // Erst prüfen, dann schreiben: der abgelehnte Eintrag hinterlässt im
+            // Ziel weder Datei noch Elternordner.
+            assert_eq!(
+                fs::read_dir(&out).expect("Zielordner").count(),
+                0,
+                "keine Teil-Extraktion von {}",
+                name
+            );
             fs::remove_file(&zip_path).ok();
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `a//../../evil.txt` (doppelte Slashes + Aufstieg) — im JS-Test der fünfte
+    /// Fall. Leere Segmente sind hier ein Escape, kein stilles Normalisieren.
+    #[test]
+    fn zip_rejects_double_slash_traversal() {
+        let dir = temp_dir("dotslash");
+        let out = dir.join("out");
+        for name in [
+            "a//../../evil.txt",
+            "a//b/../../../evil.txt",
+            "a/./../../evil.txt",
+            "//evil.txt",
+        ] {
+            let zip_path = write_zip(
+                &dir,
+                &[
+                    ("ok.txt", b"safe", 0o100644, 0, 4),
+                    (name, b"pwn", 0o100644, 0, 3),
+                ],
+            );
+            let err = extract_zip(&zip_path, &out, Budget::default()).unwrap_err();
+            assert!(
+                matches!(err, ArchiveError::Escape { .. }),
+                "{}: {:?}",
+                name,
+                err
+            );
+            assert!(!dir.join("evil.txt").exists(), "{}: nichts außerhalb", name);
+            assert!(!out.join("evil.txt").exists(), "{}: nichts im Ziel", name);
+            assert!(
+                !out.join("a").exists(),
+                "{}: kein Teil-Verzeichnis des abgelehnten Eintrags",
+                name
+            );
+            fs::remove_file(&zip_path).ok();
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Leere Segmente sind ein Fehler, kein stilles Normalisieren — sonst hinge
+    /// die Containment-Prüfung daran, dass `Path::push` doppelte Trenner selbst
+    /// wegwischt.
+    #[test]
+    fn zip_rejects_empty_path_segments() {
+        let dir = temp_dir("emptyseg");
+        for name in ["a//b.txt", "a//b/", "a//b//c", "//a"] {
+            let zip_path = write_zip(&dir, &[(name, b"x", 0o100644, 0, 1)]);
+            let err = extract_zip(&zip_path, &dir.join("out"), Budget::default()).unwrap_err();
+            assert!(
+                matches!(err, ArchiveError::Escape { .. }),
+                "{}: {:?}",
+                name,
+                err
+            );
+            fs::remove_file(&zip_path).ok();
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zip_creates_directories_for_directory_entries() {
+        let dir = temp_dir("diritem");
+        let zip_path = write_zip(
+            &dir,
+            &[
+                ("bin/", b"", 0o040755, 0, 0),
+                ("bin/llama-server", b"#!/bin/sh\n", 0o100755, 0, 10),
+            ],
+        );
+        let out = dir.join("out");
+        let result = extract_zip(&zip_path, &out, Budget::default()).unwrap();
+        assert_eq!(result.entries, 2);
+        let bin = out.join("bin");
+        assert!(bin.is_dir(), "Verzeichniseintrag legt ein Verzeichnis an");
+        assert!(
+            fs::metadata(&bin).unwrap().is_dir(),
+            "und keine Datei gleichen Namens"
+        );
+        assert_eq!(
+            fs::read_to_string(bin.join("llama-server")).unwrap(),
+            "#!/bin/sh\n"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `0o100755` bleibt ausführbar; privilegierte Bits aus dem Archiv werden
+    /// nicht übernommen. Auf Nicht-Unix gibt es keine POSIX-Bits — der Test
+    /// läuft dort nicht (Skip ist dokumentiert, nicht still).
+    #[cfg(unix)]
+    #[test]
+    fn zip_preserves_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let zip_path = write_zip(
+            &dir,
+            &[
+                ("bin/llama-server", b"#!/bin/sh\n", 0o100755, 0, 12),
+                ("docs/readme.txt", b"ok", 0o100644, 0, 2),
+                ("setuid.bin", b"x", 0o104755, 0, 1),
+            ],
+        );
+        let out = dir.join("out");
+        extract_zip(&zip_path, &out, Budget::default()).unwrap();
+        let mode_of =
+            |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of("bin/llama-server"), 0o755, "ausführbar");
+        assert_eq!(mode_of("docs/readme.txt"), 0o644, "normale Datei");
+        assert_eq!(mode_of("setuid.bin"), 0o755, "setuid wird nicht übernommen");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn zip_preserves_executable_bit() {
+        // Auf Windows gibt es keine POSIX-Modi; dort setzt `grant_executable`
+        // in `backend_install` die Ausführbarkeit nach dem Entpacken.
     }
 
     #[test]
@@ -700,7 +885,15 @@ mod tests {
         let zip_path = write_zip(&dir, &[("link", b"/etc/passwd", 0o120777, 0, 11)]);
         let out = dir.join("out");
         let err = extract_zip(&zip_path, &out, Budget::default()).unwrap_err();
-        assert!(matches!(err, ArchiveError::Symlink { .. }), "{:?}", err);
+        // Erkennbare Symlink-Semantik, nicht „irgendein Fehler": das JS prüft
+        // auf /Symlink/ in der Meldung, hier ist es die Fehlervariante plus Key.
+        match &err {
+            ArchiveError::Symlink { entry } => assert_eq!(entry, "link"),
+            other => panic!("Symlink erwartet, bekam {:?}", other),
+        }
+        assert_eq!(err.key(), "error.archiveSymlink");
+        assert_eq!(err.detail(), vec![("entry", "link".to_string())]);
+        assert!(!out.join("link").exists(), "kein Link angelegt");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -761,17 +954,52 @@ mod tests {
         );
         fs::remove_file(&zip_path).ok();
 
-        // Methode 12 (bzip2) steht nicht im Feature-Set und muss abgelehnt werden.
+        // Methode 12 (bzip2) steht nicht im Feature-Set und muss abgelehnt werden —
+        // das JS-Äquivalent „nur Store (0) und Deflate (8)".
         let zip_path = write_zip(&dir, &[("x.txt", b"x", 0o100644, 12, 1)]);
         let err = extract_zip(&zip_path, &dir.join("other"), Budget::default()).unwrap_err();
         assert!(
-            matches!(
-                err,
-                ArchiveError::UnsupportedMethod { method: 12 } | ArchiveError::Io(_)
-            ),
+            matches!(err, ArchiveError::UnsupportedMethod { method: 12 }),
             "{:?}",
             err
         );
+        assert_eq!(err.key(), "error.archiveUnsupportedMethod");
+        // Nichts vom abgelehnten Eintrag im Ziel.
+        assert!(!dir.join("other").join("x.txt").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Kaputte Archive liefern `Err`, niemals Panic — der Produktionspfad hat
+    /// auf Eingabedaten kein `unwrap`/`expect`.
+    #[test]
+    fn corrupt_archives_are_errors_not_panics() {
+        let dir = temp_dir("corrupt");
+        let out = dir.join("out");
+
+        // ZIP ohne EOCD: abgeschnitten mitten im Zentralverzeichnis.
+        let mut bytes = build_zip(&[("a.txt", b"a", 0o100644, 0, 1)]);
+        let keep = bytes.len() - 12;
+        bytes.truncate(keep);
+        let truncated = dir.join("truncated.zip");
+        fs::write(&truncated, &bytes).unwrap();
+        let err = extract_zip(&truncated, &out, Budget::default()).unwrap_err();
+        assert!(matches!(err, ArchiveError::Io(_)), "{:?}", err);
+
+        // Keine ZIP-Signatur.
+        let junk_zip = dir.join("junk.zip");
+        fs::write(&junk_zip, [0x41u8; 128]).unwrap();
+        assert!(extract_zip(&junk_zip, &out, Budget::default()).is_err());
+
+        // tar mit kaputten Headern (Checksumme stimmt nicht).
+        let junk_tar = dir.join("junk.tar");
+        fs::write(&junk_tar, [0x42u8; 640]).unwrap();
+        assert!(extract_tar(&junk_tar, &out, Budget::default()).is_err());
+
+        // gzip, das kein gzip ist.
+        let junk_tgz = dir.join("junk.tar.gz");
+        fs::write(&junk_tgz, b"definitely not gzip").unwrap();
+        assert!(extract(&junk_tgz, &out, Budget::default()).is_err());
+
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -878,15 +1106,58 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Endungs-Auswahl wie `extractArchiveSafe` im JS: `.zip`, `.tar`, `.tgz`,
+    /// `.tar.gz` (case-insensitiv, weil das Original `toLowerCase()` nutzt).
+    /// Alles andere wird abgelehnt, nicht geraten.
     #[test]
-    fn dispatch_uses_extension() {
-        let dir = temp_dir("dispatch");
-        let path = dir.join("thing.7z");
-        fs::write(&path, b"nope").unwrap();
-        assert!(matches!(
-            extract(&path, &dir.join("out"), Budget::default()).unwrap_err(),
-            ArchiveError::Unsupported { .. }
-        ));
+    fn zip_extract_dispatches_on_extension() {
+        let dir = temp_dir("extract");
+        let zip_bytes = build_zip(&[("a.txt", b"a", 0o100644, 0, 1)]);
+        let tar_bytes = build_tar(&[("b.txt", b"b")]);
+        let gz_bytes = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        for (name, bytes, inner, content) in [
+            ("pkg.zip", zip_bytes, "a.txt", "a"),
+            (
+                "PKG.ZIP",
+                build_zip(&[("a.txt", b"a", 0o100644, 0, 1)]),
+                "a.txt",
+                "a",
+            ),
+            ("pkg.tar", tar_bytes, "b.txt", "b"),
+            ("pkg.tar.gz", gz_bytes.clone(), "b.txt", "b"),
+            ("pkg.TGZ", gz_bytes, "b.txt", "b"),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let target = dir.join(format!("out-{}", name.replace('.', "-")));
+            extract(&path, &target, Budget::default())
+                .unwrap_or_else(|e| panic!("{}: {:?}", name, e));
+            assert_eq!(
+                fs::read_to_string(target.join(inner)).unwrap(),
+                content,
+                "{} wurde entpackt",
+                name
+            );
+        }
+
+        for name in ["thing.7z", "pkg.tar.xz", "pkg.zip.bak", "pkg"] {
+            let path = dir.join(name);
+            fs::write(&path, b"nope").unwrap();
+            let err = extract(&path, &dir.join("bad"), Budget::default()).unwrap_err();
+            assert!(
+                matches!(err, ArchiveError::Unsupported { .. }),
+                "{}: {:?}",
+                name,
+                err
+            );
+            assert_eq!(err.key(), "error.archiveUnsupported");
+        }
+
         fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1116,4 +1116,31 @@ mod tests {
         assert_eq!(error.key(), "error.backendUnknown");
         assert!(neighbor.exists());
     }
+
+    /// Endungs-Parität mit dem JS-Installer: `installBackend` entpackt dort nur
+    /// `*.zip`, `*.tar.gz` und `*.tgz` (die Regex-Zeilen im JS-Pendant), also
+    /// genau das, was `is_extractable` durchlässt. `.tar` fehlt hier bewusst —
+    /// `archive::extract` kann es (wie `extractArchiveSafe`), aber kein
+    /// Release-Asset eines Backends ist ein nacktes tar.
+    #[test]
+    fn is_extractable_spiegelt_die_js_installer_liste() {
+        for name in [
+            "llama-b1234-bin-ubuntu-x64.zip",
+            "backend.tar.gz",
+            "uv.tgz",
+            "LLAMA.ZIP",
+            "archiv.TAR.GZ",
+        ] {
+            assert!(is_extractable(name), "{name} muss entpackt werden");
+        }
+        for name in [
+            "backend.tar",
+            "backend.tar.xz",
+            "backend.7z",
+            "llama-server",
+            "backend.zip.part",
+        ] {
+            assert!(!is_extractable(name), "{name} darf nicht entpackt werden");
+        }
+    }
 }
