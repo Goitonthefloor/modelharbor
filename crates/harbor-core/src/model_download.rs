@@ -475,6 +475,8 @@ pub async fn download_onnx_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_https;
+    use crate::test_https::response;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -833,6 +835,202 @@ mod tests {
         let params = err.params().unwrap();
         assert_eq!(params["repo"], "amd/Leer");
         assert_eq!(params["sub"], "root");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* ------ Paritaet zu test/download-security.test.js (Modell-Pfad) ------ */
+    //
+    // Im Original laufen die drei Resume-Regressionen je einmal gegen
+    // `backends.downloadToFile` und einmal gegen `models.downloadFile`. Im Port
+    // teilen sich beide Aufrufer `download::download_to_file`; die Faelle hier
+    // belegen, dass der Modell-Pfad (Dateiliste → Teildatei → Hash → Umbenennen)
+    // diese Semantik wirklich durchreicht und nicht auf halbem Weg verliert.
+
+    /// Range ignoriert (200): die Teildatei wird ersetzt, nicht aneinandergehaengt.
+    #[tokio::test]
+    async fn modell_download_ignoriert_einen_ignorierten_range_header() {
+        let body = vec![0x41u8; 1000];
+        let served = body.clone();
+        let meta = siblings_json(&[("model.gguf", &body, Some(sha256_hex(&body)))]);
+        let server = test_https::spawn_server(move |head| {
+            if head.starts_with("GET /api/models/") {
+                response("200 OK", &[("Content-Type", "application/json")], &meta)
+            } else {
+                // Der Server ignoriert den Range-Header und liefert alles.
+                response("200 OK", &[], &served)
+            }
+        })
+        .await;
+        let dir = scratch("gguf-range-ignored");
+        let folder = dir.join("org__repo");
+        std::fs::create_dir_all(&folder).expect("Modellordner");
+        let part = download::part_path(folder.join("model.gguf"));
+        std::fs::write(&part, vec![0x42u8; 100]).expect("Teildatei");
+
+        let result = download_model(
+            &test_https::client(),
+            &server.url(""),
+            "org/repo",
+            "model.gguf",
+            &dir,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .expect("Download muss gelingen");
+
+        let final_path = folder.join("model.gguf");
+        assert_eq!(result.size_bytes, 1000);
+        assert_eq!(
+            std::fs::read(&final_path).expect("Datei"),
+            body,
+            "200 ersetzt die Teildatei, statt sie um die alten 100 Bytes zu verlaengern"
+        );
+        assert!(!part.exists(), ".part ist nach dem Umbenennen weg");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|head| head.to_lowercase().contains("range: bytes=100-")),
+            "der Resume-Header ging raus: {:?}",
+            server.requests()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Echte Fortsetzung (206): nur der Rest wird geholt und angehaengt.
+    #[tokio::test]
+    async fn modell_download_setzt_eine_echte_206_fortsetzung_fort() {
+        let body: Vec<u8> = (0..400u32).map(|i| (i % 251) as u8).collect();
+        let tail = body[100..].to_vec();
+        let full = body.clone();
+        let meta = siblings_json(&[("model.gguf", &body, Some(sha256_hex(&body)))]);
+        let server = test_https::spawn_server(move |head| {
+            if head.starts_with("GET /api/models/") {
+                response("200 OK", &[("Content-Type", "application/json")], &meta)
+            } else if head.to_lowercase().contains("range: bytes=100-") {
+                response(
+                    "206 Partial Content",
+                    &[("Content-Range", "bytes 100-399/400")],
+                    &tail,
+                )
+            } else {
+                response("200 OK", &[], &full)
+            }
+        })
+        .await;
+        let dir = scratch("gguf-resume");
+        let folder = dir.join("org__repo");
+        std::fs::create_dir_all(&folder).expect("Modellordner");
+        let part = download::part_path(folder.join("model.gguf"));
+        std::fs::write(&part, &body[..100]).expect("Teildatei");
+
+        let result = download_model(
+            &test_https::client(),
+            &server.url(""),
+            "org/repo",
+            "model.gguf",
+            &dir,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .expect("Download muss gelingen");
+
+        let final_path = folder.join("model.gguf");
+        assert_eq!(result.size_bytes, 400);
+        assert_eq!(std::fs::read(&final_path).expect("Datei"), body);
+        assert!(server
+            .requests()
+            .iter()
+            .any(|head| head.to_lowercase().contains("range: bytes=100-")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Relativer Redirect der Datei-URL wird gegen die Basis aufgeloest.
+    #[tokio::test]
+    async fn modell_download_loest_einen_relativen_redirect_auf() {
+        let body = b"redirect-nutzlast".to_vec();
+        let served = body.clone();
+        let meta = siblings_json(&[("model.gguf", &body, Some(sha256_hex(&body)))]);
+        let server = test_https::spawn_server(move |head| {
+            if head.starts_with("GET /api/models/") {
+                response("200 OK", &[("Content-Type", "application/json")], &meta)
+            } else if head.starts_with("GET /org/repo/resolve/main/model.gguf") {
+                response("302 Found", &[("Location", "/spiegel/model.gguf")], &[])
+            } else {
+                response("200 OK", &[], &served)
+            }
+        })
+        .await;
+        let dir = scratch("gguf-redirect");
+
+        let result = download_model(
+            &test_https::client(),
+            &server.url(""),
+            "org/repo",
+            "model.gguf",
+            &dir,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .expect("Download muss gelingen");
+
+        let final_path = dir.join("org__repo").join("model.gguf");
+        assert_eq!(result.size_bytes, body.len() as u64);
+        assert_eq!(std::fs::read(&final_path).expect("Datei"), body);
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "Dateiliste, Redirect und Zielanfrage: {requests:?}"
+        );
+        assert!(requests[2].starts_with("GET /spiegel/model.gguf"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `416` heißt auch im Modell-Pfad: die Teildatei war schon vollstaendig.
+    /// Entscheidend ist, dass der Inhalt von der Platte kommt — die 416-Antwort
+    /// hat keinen Rumpf, ein Neuschreiben wuerde die Datei also leeren.
+    #[tokio::test]
+    async fn modell_download_wertet_416_als_schon_vollstaendig() {
+        let body = vec![0x5Au8; 512];
+        let meta = siblings_json(&[("model.gguf", &body, Some(sha256_hex(&body)))]);
+        let server = test_https::spawn_server(move |head| {
+            if head.starts_with("GET /api/models/") {
+                response("200 OK", &[("Content-Type", "application/json")], &meta)
+            } else {
+                response(
+                    "416 Range Not Satisfiable",
+                    &[("Content-Range", "bytes */512")],
+                    &[],
+                )
+            }
+        })
+        .await;
+        let dir = scratch("gguf-416");
+        let folder = dir.join("org__repo");
+        std::fs::create_dir_all(&folder).expect("Modellordner");
+        let part = download::part_path(folder.join("model.gguf"));
+        std::fs::write(&part, &body).expect("vollstaendige Teildatei");
+
+        let result = download_model(
+            &test_https::client(),
+            &server.url(""),
+            "org/repo",
+            "model.gguf",
+            &dir,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .expect("416 bedeutet: schon vollstaendig");
+
+        let final_path = folder.join("model.gguf");
+        assert_eq!(result.size_bytes, 512);
+        assert_eq!(std::fs::read(&final_path).expect("Datei"), body);
+        assert!(!part.exists(), ".part ist nach dem Umbenennen weg");
         std::fs::remove_dir_all(&dir).ok();
     }
 

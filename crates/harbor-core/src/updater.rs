@@ -443,6 +443,21 @@ pub async fn download_file(
     options: DownloadOptions,
     on_progress: impl Fn(Progress),
 ) -> Result<Download, UpdaterError> {
+    let client = Client::builder().user_agent("ModelHarbor").build()?;
+    download_file_with(&client, url, dest, options, on_progress).await
+}
+
+/// Dieselbe Funktion mit vorgegebenem Client. Der Client wird hereingereicht,
+/// damit Tests gegen den TLS-Testserver fahren können: nur mit dem
+/// Fixture-Zertifikat als Root bleibt die Kettenprüfung aktiv, statt sie per
+/// `danger_accept_invalid_certs` abzuschalten.
+pub(crate) async fn download_file_with(
+    client: &Client,
+    url: &str,
+    dest: impl AsRef<Path>,
+    options: DownloadOptions,
+    on_progress: impl Fn(Progress),
+) -> Result<Download, UpdaterError> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(UpdaterError::InvalidUrl);
@@ -454,7 +469,6 @@ pub async fn download_file(
         }
     }
 
-    let client = Client::builder().user_agent("ModelHarbor").build()?;
     let res = client.get(url).send().await?;
     if !res.status().is_success() {
         return Err(UpdaterError::DownloadFailed(res.status().as_u16()));
@@ -546,6 +560,8 @@ pub async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_https;
+    use crate::test_https::response;
     use sha2::{Digest as _, Sha256};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -845,31 +861,49 @@ mod tests {
     async fn download_checks_explicit_digest_and_deletes_on_mismatch() {
         let body = b"update-paket".to_vec();
         let served = body.clone();
-        let base = serve(move |_| (200, served.clone())).await;
+        let server = test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
+        let client = test_https::client();
         let dir = tempdir();
 
         // passender Digest (auch mit 'sha256:'-Präfix) wird akzeptiert
         let ok_dest = dir.join("ok.exe");
-        let res = download_file(
-            &format!("{base}/ok.exe"),
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let res = download_file_with(
+            &client,
+            &server.url("/ok.exe"),
             &ok_dest,
             DownloadOptions {
                 sha256: Some(format!("sha256:{}", sha256_hex(&body))),
                 ..Default::default()
             },
-            |_| {},
+            move |p| sink.lock().unwrap().push(p),
         )
         .await
         .unwrap();
         assert_eq!(res.size, body.len() as u64);
+        assert_eq!(res.dest, ok_dest);
         assert_eq!(std::fs::read(&ok_dest).unwrap(), body);
+        // Parität zu hardening.test.js: das letzte Event ist 'done' mit 100 %,
+        // davor gab es echte Download-Fortschritte.
+        let seen = events.lock().unwrap().clone();
+        let last = seen.last().expect("mindestens ein Fortschritts-Event");
+        assert_eq!(last.phase, Phase::Done);
+        assert_eq!(last.percent, 100.0);
+        assert_eq!(last.done_bytes, body.len() as u64);
+        assert_eq!(last.total_bytes, body.len() as u64);
+        assert!(
+            seen.iter().any(|p| p.phase == Phase::Download),
+            "ein Download-Event fehlt: {seen:?}"
+        );
 
         // falscher Digest: Abbruch, Datei wird entfernt, kein 'done'-Event
         let bad_dest = dir.join("bad.exe");
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let err = download_file(
-            &format!("{base}/bad.exe"),
+        let err = download_file_with(
+            &client,
+            &server.url("/bad.exe"),
             &bad_dest,
             DownloadOptions {
                 sha256: Some("c".repeat(64)),
@@ -897,10 +931,12 @@ mod tests {
 
     #[tokio::test]
     async fn download_without_digest_is_rejected_fail_closed() {
-        let base = serve(|_| (200, b"ohne-digest".to_vec())).await;
+        let served = b"ohne-digest".to_vec();
+        let server = test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
         let dest = tempdir().join("ohne.exe");
-        let err = download_file(
-            &format!("{base}/ohne.exe"),
+        let err = download_file_with(
+            &test_https::client(),
+            &server.url("/ohne.exe"),
             &dest,
             DownloadOptions::default(),
             |_| {},
@@ -919,40 +955,40 @@ mod tests {
     async fn download_uses_release_api_digest_when_none_is_given() {
         let _gate = digest_cache_guard();
         let body = b"release-paket".to_vec();
-        let json_slot: Arc<OnceLock<Vec<u8>>> = Arc::new(OnceLock::new());
-        let body_slot = body.clone();
-        let slot = json_slot.clone();
-        let base = serve(move |path| {
-            if path.contains("/repos/") {
-                (200, slot.get().cloned().unwrap_or_default())
-            } else {
-                (200, body_slot.clone())
-            }
-        })
-        .await;
-        let url = format!("{base}/ModelHarbor-2.0.0.AppImage");
+        let served = body.clone();
+        let asset_server =
+            test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
+        let url = asset_server.url("/ModelHarbor-2.0.0.AppImage");
         let digest = format!("sha256:{}", sha256_hex(&body));
-        json_slot
-            .set(github_json(
-                "2.0.0",
-                &[(
-                    "ModelHarbor-2.0.0.AppImage",
-                    url.as_str(),
-                    body.len() as u64,
-                    Some(digest),
-                )],
-            ))
-            .unwrap();
+        let json = github_json(
+            "2.0.0",
+            &[(
+                "ModelHarbor-2.0.0.AppImage",
+                url.as_str(),
+                body.len() as u64,
+                Some(digest),
+            )],
+        );
+        // Die Release-API bleibt auf dem Klartext-Server: `fetch_latest_release`
+        // baut seinen eigenen Client. Geprüft wird der Paketdownload — und der
+        // läuft über TLS mit Zertifikatskette.
+        let api = serve(move |_| (200, json.clone())).await;
 
         // Die Release-API füllt den Digest-Cache …
-        let release = fetch_latest_release(cfg(&base)).await.unwrap().unwrap();
+        let release = fetch_latest_release(cfg(&api)).await.unwrap().unwrap();
         assert_eq!(release.assets[0].url, url);
 
         // … ein Download ohne expliziten Digest wird trotzdem geprüft und besteht.
         let dest = tempdir().join("cached.AppImage");
-        let res = download_file(&url, &dest, DownloadOptions::default(), |_| {})
-            .await
-            .unwrap();
+        let res = download_file_with(
+            &test_https::client(),
+            &url,
+            &dest,
+            DownloadOptions::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(res.size, body.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), body);
     }
@@ -965,43 +1001,100 @@ mod tests {
         let _gate = digest_cache_guard();
         let real = b"echtes-paket".to_vec();
         let tampered = b"manipuliertes-paket".to_vec();
-        let json_slot: Arc<OnceLock<Vec<u8>>> = Arc::new(OnceLock::new());
-        let body_slot = tampered.clone();
-        let slot = json_slot.clone();
-        let base = serve(move |path| {
-            if path.contains("/repos/") {
-                (200, slot.get().cloned().unwrap_or_default())
-            } else {
-                (200, body_slot.clone())
-            }
-        })
-        .await;
-        let url = format!("{base}/ModelHarbor-2.0.0.AppImage");
-        json_slot
-            .set(github_json(
-                "2.0.0",
-                &[(
-                    "ModelHarbor-2.0.0.AppImage",
-                    url.as_str(),
-                    real.len() as u64,
-                    Some(format!("sha256:{}", sha256_hex(&real))),
-                )],
-            ))
-            .unwrap();
+        let served = tampered.clone();
+        let asset_server = test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
+        let url = asset_server.url("/ModelHarbor-2.0.0.AppImage");
+        let json = github_json(
+            "2.0.0",
+            &[(
+                "ModelHarbor-2.0.0.AppImage",
+                url.as_str(),
+                real.len() as u64,
+                Some(format!("sha256:{}", sha256_hex(&real))),
+            )],
+        );
+        let api = serve(move |_| (200, json.clone())).await;
 
-        let release = fetch_latest_release(cfg(&base)).await.unwrap().unwrap();
+        let release = fetch_latest_release(cfg(&api)).await.unwrap().unwrap();
         assert_eq!(release.assets[0].url, url);
 
         let dest = tempdir().join("tampered.AppImage");
-        let err = download_file(&url, &dest, DownloadOptions::default(), |_| {})
-            .await
-            .unwrap_err();
+        let err = download_file_with(
+            &test_https::client(),
+            &url,
+            &dest,
+            DownloadOptions::default(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         let text = format!("{err} {}", err.code()).to_lowercase();
         assert!(
             text.contains("prüfsumme") || text.contains("checksum"),
             "{text}"
         );
         assert!(!dest.exists(), "manipulierte Datei bleibt nicht liegen");
+    }
+
+    /// `hardening.test.js`: das Ziel ist ein Verzeichnis → Fehler statt Panik,
+    /// und das Verzeichnis bleibt bestehen (kein Aufräumen am falschen Pfad).
+    #[tokio::test]
+    async fn download_into_a_directory_fails_without_touching_it() {
+        let served = vec![0x41u8; 100];
+        let server = test_https::spawn_server(move |_| response("200 OK", &[], &served)).await;
+        let dir = tempdir();
+        let dest = dir.join("ist-ein-verzeichnis");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let err = download_file_with(
+            &test_https::client(),
+            &server.url("/update.exe"),
+            &dest,
+            DownloadOptions {
+                sha256: Some("a".repeat(64)),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, UpdaterError::Io(_)),
+            "Schreibfehler muss als Io gemeldet werden, war: {err}"
+        );
+        assert!(dest.is_dir(), "das Verzeichnis bleibt bestehen");
+    }
+
+    /// `hardening.test.js`: ein Dienst, der den Rumpf nie fertig schreibt, muss
+    /// über den Inaktivitäts-Timeout abbrechen — und die Teildatei entfernen.
+    #[tokio::test]
+    async fn inactivity_timeout_aborts_a_stalled_download() {
+        // Angekündigt ist 1 MB, geliefert werden 10 Bytes; danach bleibt die
+        // Verbindung offen (kein EOF, kein Verbindungsabbau).
+        let mut partial =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n".to_vec();
+        partial.extend_from_slice(&[0x41u8; 10]);
+        let server =
+            test_https::spawn_stalling_server(move |_| partial.clone(), Duration::from_secs(10))
+                .await;
+        let dest = tempdir().join("haengt.exe");
+
+        let err = download_file_with(
+            &test_https::client(),
+            &server.url("/x"),
+            &dest,
+            DownloadOptions {
+                inactivity: Duration::from_millis(250),
+                sha256: Some("b".repeat(64)),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UpdaterError::Timeout), "{err}");
+        assert!(!dest.exists(), "unvollstaendige Datei bleibt nicht liegen");
     }
 
     fn tempdir() -> PathBuf {
@@ -1020,16 +1113,26 @@ mod tests {
 
     #[test]
     fn invalid_url_is_rejected_before_any_io() {
-        let res = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(download_file(
-                "file:///etc/passwd",
-                tempdir().join("x"),
-                DownloadOptions::default(),
-                |_| {},
-            ));
-        assert!(matches!(res, Err(UpdaterError::InvalidUrl)));
+        let dir = tempdir();
+        for url in ["file:///etc/passwd", "ftp://example.invalid/x.exe", ""] {
+            let dest = dir.join("nicht/angelegt/x.exe");
+            let res = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(download_file(
+                    url,
+                    &dest,
+                    DownloadOptions::default(),
+                    |_| {},
+                ));
+            assert!(
+                matches!(res, Err(UpdaterError::InvalidUrl)),
+                "{url:?} muss vor jedem Netzzugriff abgelehnt werden"
+            );
+            // Auch das Elternverzeichnis darf nicht entstehen: die Prüfung
+            // läuft vor `create_dir_all` und vor dem Schreiben.
+            assert!(!dir.join("nicht").exists(), "{url:?} hat IO ausgelöst");
+        }
     }
 }

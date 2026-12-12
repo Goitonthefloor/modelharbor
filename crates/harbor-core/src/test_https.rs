@@ -16,6 +16,7 @@
 //! Server ohne `add_root_certificate` an und erwartet einen Fehler.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -83,12 +84,47 @@ impl TestServer {
     }
 }
 
+/// Baut eine komplette HTTP/1.1-Antwort: Statuszeile, Kopfzeilen, Leerzeile,
+/// Body. Die Laenge wird immer gesetzt, damit Clients den Rumpf abgrenzen
+/// koennen — dieselbe Form, die ein echter Server liefert.
+pub(crate) fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (key, value) in headers {
+        head.push_str(&format!("{key}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
 /// Startet den TLS-Server auf `127.0.0.1:0` und liefert seine `https://`-Basis.
 ///
 /// `handler` bekommt den kompletten Anfrage-Kopf (inkl. Request-Zeile) und
 /// gibt die komplette Antwort zurueck — dieselbe Form wie der frueher hier
 /// benutzte Klartext-Server, damit die Tests nur die URL tauschen.
 pub(crate) async fn spawn_server<H>(handler: H) -> TestServer
+where
+    H: Fn(&str) -> Vec<u8> + Send + 'static,
+{
+    spawn_with(handler, None).await
+}
+
+/// Wie [`spawn_server`], laesst die Verbindung nach der Antwort aber `hold`
+/// offen, statt sie zu schliessen. So laesst sich ein haengender Strom bauen
+/// (Kopfzeilen angekuendigt, Rumpf nie fertig) — ohne diese Variante waere ein
+/// Inaktivitaets-Timeout nicht pruefbar, weil `shutdown` immer das EOF setzt.
+pub(crate) async fn spawn_stalling_server<H>(handler: H, hold: Duration) -> TestServer
+where
+    H: Fn(&str) -> Vec<u8> + Send + 'static,
+{
+    spawn_with(handler, Some(hold)).await
+}
+
+async fn spawn_with<H>(handler: H, hold: Option<Duration>) -> TestServer
 where
     H: Fn(&str) -> Vec<u8> + Send + 'static,
 {
@@ -124,6 +160,9 @@ where
             let head = String::from_utf8_lossy(&buf).to_string();
             seen.lock().unwrap().push(head.clone());
             let _ = stream.write_all(&handler(&head)).await;
+            if let Some(hold) = hold {
+                tokio::time::sleep(hold).await;
+            }
             let _ = stream.shutdown().await;
         }
     });

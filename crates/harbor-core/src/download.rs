@@ -270,23 +270,12 @@ pub fn hf_resolve_url(repo: &str, path: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_https;
+    use crate::test_https::response;
+    use std::sync::OnceLock;
 
-    /// Alle Tests fahren einen echten TLS-Server auf Loopback an
-    /// (`crate::test_https`). Der Client vertraut ausschliesslich dem
-    /// Fixture-Zertifikat; die Kette wird also geprueft, nicht abgeschaltet.
-    fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-        let mut head = format!(
-            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        for (key, value) in headers {
-            head.push_str(&format!("{key}: {value}\r\n"));
-        }
-        head.push_str("\r\n");
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
-    }
+    // Alle Tests fahren einen echten TLS-Server auf Loopback an
+    // (`crate::test_https`). Der Client vertraut ausschliesslich dem
+    // Fixture-Zertifikat; die Kette wird also geprueft, nicht abgeschaltet.
 
     /// Frisches Arbeitsverzeichnis pro Test unter `target/test-tmp`.
     fn scratch(name: &str) -> PathBuf {
@@ -404,6 +393,13 @@ mod tests {
         assert_eq!(last, 100);
         assert_eq!(std::fs::read(&dest).unwrap().len(), 100);
         assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // Gegenprobe: der Range-Header ging wirklich raus — ohne ihn waere der
+        // Fall „Server ignoriert Range“ gar nicht eingetreten.
+        assert!(
+            headers_of(&server.requests()[0]).contains("range: bytes=30-"),
+            "{:?}",
+            server.requests()
+        );
     }
 
     #[tokio::test]
@@ -526,6 +522,50 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.bytes, 16);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "Redirect muss zu einer zweiten Anfrage fuehren"
+        );
+        assert!(requests[1].starts_with("GET /real/model.gguf"));
+    }
+
+    /// Gegenstueck zum relativen Redirect: ein absoluter `Location`-Wert
+    /// (inklusive Schema, Host und Port) muss ebenso verfolgt werden.
+    #[tokio::test]
+    async fn absolute_redirect_location_is_followed() {
+        let body = vec![4u8; 24];
+        let served = body.clone();
+        // Die Ziel-URL steht erst fest, wenn der Server seinen Port kennt —
+        // gesetzt direkt nach `spawn_server`, also vor der ersten Anfrage.
+        let target: std::sync::Arc<OnceLock<String>> = std::sync::Arc::new(OnceLock::new());
+        let slot = target.clone();
+        let server = test_https::spawn_server(move |head| {
+            if head.starts_with("GET /start") {
+                let location = slot.get().cloned().unwrap_or_default();
+                response("302 Found", &[("Location", location.as_str())], &[])
+            } else {
+                response("200 OK", &[], &served)
+            }
+        })
+        .await;
+        target.set(server.url("/real/model.gguf")).unwrap();
+        let dir = scratch("download-absolute-redirect");
+        let dest = dir.join("model.gguf");
+
+        let outcome = download_to_file(
+            &test_https::client(),
+            &server.url("/start"),
+            &dest,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.bytes, 24);
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         let requests = server.requests();
         assert_eq!(

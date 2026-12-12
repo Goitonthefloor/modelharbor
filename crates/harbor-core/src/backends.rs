@@ -1369,6 +1369,27 @@ mod tests {
         assert!(root.join("opfer.txt").exists());
     }
 
+    /// `download-security.test.js`: `../<nachbar>` zielt auf ein Verzeichnis
+    /// NEBEN dem Install-Root — das darf weder gelöscht werden noch darf der
+    /// Aufruf irgendetwas innerhalb des Roots entfernen.
+    #[test]
+    fn remove_rejects_traversal_into_a_neighbour_directory() {
+        let base = scratch("backend-remove-neighbour");
+        let root = base.join("backends");
+        let victim = base.join("backends-evil");
+        fs::create_dir_all(root.join("onnx")).expect("Backend-Ordner");
+        fs::create_dir_all(&victim).expect("Nachbarverzeichnis");
+        fs::write(victim.join("wichtig.txt"), b"darf nicht geloescht werden").expect("Datei");
+
+        let err = remove(&root, "../backends-evil").expect_err("muss abgelehnt werden");
+        assert_eq!(err.key(), "error.backendUnknown");
+        assert!(
+            victim.join("wichtig.txt").exists(),
+            "Nachbarverzeichnis bleibt unangetastet"
+        );
+        assert!(root.join("onnx").exists(), "Install-Root bleibt bestehen");
+    }
+
     #[test]
     fn install_dir_stays_below_the_root() {
         let def = find("linux-cpu").expect("linux-cpu");
