@@ -155,6 +155,31 @@ fn assert_only(dir: &Path, allowed: &[&str], context: &str) {
     );
 }
 
+/// Prüft eine Ebene ÜBER dem Sandkasten. Ein Eintragsname `../../evil.txt` aus
+/// dem Zielordner landet nicht im Sandkasten, sondern im gemeinsamen Wurzelordner
+/// der Fälle — dort wäre er für `assert_only` unsichtbar. Erlaubt ist ausschließlich
+/// das eigene `case-NNNN`-Verzeichnis jedes gelaufenen Falls.
+fn assert_root_clean(root: &Path, context: &str) {
+    let foreign: Vec<String> = fs::read_dir(root)
+        .unwrap_or_else(|err| panic!("{context}: Fallwurzel nicht lesbar: {err}"))
+        .map(|entry| {
+            entry
+                .expect("Verzeichniseintrag")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| {
+            let digits = name.strip_prefix("case-").unwrap_or_default();
+            !(digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    assert!(
+        foreign.is_empty(),
+        "{context}: Ausbruch über den Sandkasten hinaus angelegt: {foreign:?}"
+    );
+}
+
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(bytes).unwrap();
@@ -487,6 +512,7 @@ fn run_archive_case(root: &Path, index: usize, case: &ArchiveCase) -> bool {
         &[case.file_name.as_str()]
     };
     assert_only(&sandbox, allowed, &case.label);
+    assert_root_clean(root, &case.label);
 
     match &result {
         Ok(extracted) => {
