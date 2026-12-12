@@ -335,6 +335,8 @@ mod tests {
 
         fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
         if root_ignores {
+            // Kein stilles Grün: der Fall ist unter root schlicht nicht prüfbar.
+            eprintln!("skip: root ignoriert Dateirechte (chmod 0o000) — EACCES nicht prüfbar");
             return;
         }
         assert!(
@@ -567,6 +569,37 @@ mod tests {
         delete_model(&fixture.base, " owner__x/a.gguf").unwrap();
 
         assert_eq!(sorted_files(&repo), vec!["a.gguf"]);
+    }
+
+    /* --------------------- Externe Modelle (Zusatzordner) --------------------- */
+
+    #[test]
+    fn external_model_is_rejected_and_files_stay() {
+        let fixture = Fixture::new("extern");
+        let root = fixture.base.join("models");
+        let extra = fixture.base.join("lmstudio");
+        fs::create_dir_all(&root).unwrap();
+        // LM-Studio-Ablage: <publisher>/<model>/<datei>.gguf — zwei Ebenen.
+        let repo = extra.join("publisher").join("modell");
+        fs::create_dir_all(&repo).unwrap();
+        fixture.put(&repo, "m-Q4_K_M.gguf", 512);
+
+        let result = delete_model(&root, "ext0:publisher/modell/m-Q4_K_M.gguf");
+
+        assert!(
+            matches!(result, Err(DeleteError::External)),
+            "Modell aus einem Zusatzordner gehört nicht dieser App"
+        );
+        assert!(
+            repo.join("m-Q4_K_M.gguf").exists(),
+            "Datei im Zusatzordner bleibt erhalten"
+        );
+        // Für Pfad-Guards ist derselbe Zusatzordner ein legitimer Root.
+        let candidate = repo.join("m-Q4_K_M.gguf");
+        assert_eq!(
+            paths::within_any_root([&root, &extra], candidate.to_str()).unwrap(),
+            candidate
+        );
     }
 
     /* --------------------------- Hilfsfunktionen --------------------------- */

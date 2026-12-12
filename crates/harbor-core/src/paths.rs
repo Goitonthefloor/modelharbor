@@ -189,11 +189,21 @@ mod tests {
         assert!(!is_within("/models", "/etc/passwd"));
         assert!(!is_within("/models", "/models-evil/model.gguf"));
         assert!(!is_within("/models", "/../etc/passwd"));
+        // Richtung zählt: ein Kandidat OBERHALB der Wurzel ist nicht "innerhalb".
+        assert!(!is_within("/a/b", "/a"));
+        assert!(is_within("/a/b", "/a/b/c"));
     }
 
     #[test]
     fn child_path_discards_directory_parts() {
         let target = child_path("/models", Some("../../boese.exe")).unwrap();
+        assert_eq!(target, PathBuf::from("/models/boese.exe"));
+        // Vier Ebenen Aufstieg: `path.basename` schneidet alles bis zum letzten Trenner ab.
+        let target = child_path("/models", Some("../../../../tmp/boese.exe")).unwrap();
+        assert_eq!(target, PathBuf::from("/models/boese.exe"));
+        // Windows-Trenner sind derselbe Ausbruchsversuch — `..\..\boese.exe` darf
+        // nicht als Dateiname mit Backslashes im Modellordner landen.
+        let target = child_path("/models", Some("..\\..\\boese.exe")).unwrap();
         assert_eq!(target, PathBuf::from("/models/boese.exe"));
         let target = child_path("/models", Some("unter/ordner/datei.gguf")).unwrap();
         assert_eq!(target, PathBuf::from("/models/datei.gguf"));
@@ -238,6 +248,10 @@ mod tests {
             within_root("/models", Some("/models/../../etc/passwd")),
             Err(PathError::Invalid)
         ));
+        // Praefix-Falle: "/models/.." muss wie "/models/../.." auf den Parent zeigen.
+        assert!(within_root("/models", Some("/models/../models-evil/x.gguf")).is_err());
+        // `/models` darf nicht als Praefix fuer `/models-evil` gelten.
+        assert!(within_root("/models", Some("/models-evil/x.gguf")).is_err());
     }
 
     #[test]
