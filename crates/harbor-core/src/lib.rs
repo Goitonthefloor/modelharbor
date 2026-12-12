@@ -18,6 +18,7 @@ pub mod download;
 pub mod gguf;
 pub mod hardware;
 pub mod hf;
+pub mod i18n;
 pub mod image_download;
 pub mod image_engine;
 pub mod image_logic;
