@@ -32,14 +32,13 @@ pub mod logging;
 pub mod model_backend;
 pub mod model_download;
 pub mod model_settings;
-pub mod nav;
 pub mod onnx_backend;
 pub mod paths;
 pub mod presets;
 pub mod runtime;
 pub mod server_config;
-pub mod settings;
 pub mod updater;
+pub mod window_guard;
 
 #[cfg(test)]
 mod tests {
