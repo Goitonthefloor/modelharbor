@@ -20,8 +20,11 @@
 //! Electron. File IO is limited to the settings/override stores — the same
 //! files the JS handlers read and write.
 
+pub mod images;
 pub mod models;
+pub mod server;
 pub mod session;
+pub mod update;
 
 use std::fmt;
 

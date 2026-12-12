@@ -178,7 +178,7 @@ impl ImageServiceState {
 
     /// `jobs.set(job.id, job)` plus `state.job = job` und der Kürzung auf
     /// [`MAX_JOBS`] (ältester Eintrag zuerst).
-    fn store_job(&mut self, job: Value) {
+    pub fn store_job(&mut self, job: Value) {
         self.jobs.push(job.clone());
         while self.jobs.len() > MAX_JOBS {
             self.jobs.remove(0);
