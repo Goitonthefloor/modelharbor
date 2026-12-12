@@ -2,16 +2,16 @@
 //!
 //! Port von `electron/hardware.js`. Enthalten sind die reinen Helfer
 //! (Hersteller-/VRAM-/Integriert-Erkennung), die injizierbaren Sonden
-//! (`CommandRunner`, `FsProbe`, `OsProbe`), `detect_linux()`, `scan_hardware()`
-//! samt Modell-Budget und die Backend-Empfehlung.
+//! (`CommandRunner`, `FsProbe`, `OsProbe`), `detect_linux()`,
+//! `detect_windows()`, `detect_mac()` sowie `scan_hardware()` samt
+//! Modell-Budget und die Backend-Empfehlung.
 //!
 //! `node`/`electron` aus dem JS-Basisobjekt fehlen: das sind Versionen der
 //! Electron-Shell, keine Hardware.
 //!
-//! Noch nicht portiert (Folge-Slices): `recommendBackend`-Aufrufe aus der
-//! Electron-Schicht, `detectWindows` und `detectMac`. `detect()` liefert für
-//! diese Plattformen deshalb einen Fehler, den `scan_hardware` wie im Original
-//! in eine Notiz verwandelt.
+//! `detect()` wählt die Plattform wie das Original; alles außer
+//! `linux`/`win32`/`darwin` liefert einen Fehler, den `scan_hardware` wie das
+//! `try/catch` im Original in eine Notiz verwandelt.
 //!
 //! Abweichung mit Absicht: Notizen (`hw.*`) und Empfehlungsgründe werden als
 //! i18n-Schlüssel plus Parameter ausgegeben statt als fertiger Satz — der Kern
@@ -790,6 +790,14 @@ pub fn recommend_backend(
 /// wie im Original verworfen — die Aufrufer prüfen nur Erfolg und Inhalt.
 pub trait CommandRunner {
     fn run(&self, cmd: &str, args: &[&str]) -> Option<String>;
+
+    /// Wie [`CommandRunner::run`], aber mit eigenem Zeitlimit. Das Original
+    /// startet `powershell.exe` mit 15 s und `system_profiler` mit 20 s statt
+    /// der 6 s der übrigen Aufrufe. Die Vorgabe nimmt das Limit der Sonde,
+    /// damit Test-Doubles nur `run` überschreiben müssen.
+    fn run_with_timeout(&self, cmd: &str, args: &[&str], _timeout: Duration) -> Option<String> {
+        self.run(cmd, args)
+    }
 }
 
 /// Kommandos mit den Grenzen von `execFile(..., { timeout: 6000, maxBuffer: 8 MiB })`.
@@ -821,6 +829,10 @@ impl SystemCommandRunner {
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+        self.run_with_timeout(cmd, args, self.timeout)
+    }
+
+    fn run_with_timeout(&self, cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
         use std::process::{Command, Stdio};
 
         let mut child = Command::new(cmd)
@@ -847,7 +859,7 @@ impl CommandRunner for SystemCommandRunner {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if started.elapsed() >= self.timeout {
+                    if started.elapsed() >= timeout {
                         let _ = child.kill();
                         let _ = child.wait();
                         // Der Leser-Thread bleibt losgelassen: ein Enkelprozess
@@ -1311,6 +1323,21 @@ pub struct GpuInfo {
     pub source: String,
     pub discrete: bool,
     pub backends: Vec<String>,
+    /// Nur Windows und macOS: `vramSource`/`vramApprox` kennt das Original nur
+    /// dort (`wmi`, `registry`, `estimate` bzw. „VRAM nicht belegt“).
+    ///
+    /// Abweichung mit Absicht: das Original schreibt bei fehlender Quelle
+    /// `"vramSource": null`, hier entfällt der Schlüssel dann ganz — beide
+    /// Leser behandeln `null` und „fehlt“ gleich.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_approx: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_source: Option<String>,
+    /// Nur macOS: geteilter Systemspeicher (Apple Silicon) und Metal-Support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unified_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metal: Option<bool>,
     #[serde(rename = "vramGB", serialize_with = "opt_number")]
     pub vram_gb: Option<f64>,
     pub vram_label: Option<String>,
@@ -1338,6 +1365,13 @@ pub struct DetectedInfo {
     pub has_rocm: bool,
     pub vulkan_devices: Vec<String>,
     pub has_npu: bool,
+    /// Nur macOS (`scanHardware`-Antwort): geteilter Speicher und die von
+    /// `sysctl` gelesene Speichergröße. Linux und Windows lassen beide Felder
+    /// weg, wie im Original.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unified_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 /// Ergebnis von [`scan_hardware`] — das flache Objekt, das `scanHardware()`
@@ -1367,6 +1401,12 @@ pub struct HardwareScan {
     #[serde(rename = "modelBudgetGB", serialize_with = "number")]
     pub model_budget_gb: f64,
     pub model_budget_source: String,
+    /// Nur macOS: aus `detectMac()` durchgereicht (geteilter Speicher,
+    /// Speichergröße laut `sysctl`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unified_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 /// Serialisiert Zahlen wie `JSON.stringify`: `24.0` wird `24`, nicht `24.0`.
@@ -1387,9 +1427,9 @@ fn opt_number<S: serde::Serializer>(value: &Option<f64>, serializer: S) -> Resul
 
 /// Fehler der Plattform-Erkennung.
 ///
-/// `win32`/`darwin` sind noch nicht portiert (`detectWindows`/`detectMac`
-/// folgen im nächsten Slice); das Original kennt diesen Fall nicht, weil es
-/// dort alle drei Plattformen gibt.
+/// Tritt nur für Plattformen auf, die weder Linux, Windows noch macOS sind —
+/// das Original fällt dort auf die Linux-Erkennung zurück, hier entsteht
+/// stattdessen eine Notiz (siehe [`scan_hardware`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {
     UnsupportedPlatform(String),
@@ -1402,7 +1442,7 @@ impl DetectError {
     pub fn message(&self) -> String {
         match self {
             Self::UnsupportedPlatform(platform) => {
-                format!("{platform} wird noch nicht unterstützt (Folgeslice)")
+                format!("{platform} wird nicht unterstützt")
             }
         }
     }
@@ -1508,6 +1548,10 @@ pub fn detect_linux(cmd: &dyn CommandRunner, fs: &dyn FsProbe) -> DetectedInfo {
                 source: "nvidia-smi".to_string(),
                 discrete: true,
                 backends: vec!["cuda".to_string(), "vulkan".to_string()],
+                vram_approx: None,
+                vram_source: None,
+                unified_memory: None,
+                metal: None,
                 vram_gb: None,
                 vram_label: None,
             });
@@ -1612,6 +1656,10 @@ pub fn detect_linux(cmd: &dyn CommandRunner, fs: &dyn FsProbe) -> DetectedInfo {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                vram_approx: None,
+                vram_source: None,
+                unified_memory: None,
+                metal: None,
                 vram_gb: None,
                 vram_label: None,
             });
@@ -1650,16 +1698,482 @@ pub fn detect_linux(cmd: &dyn CommandRunner, fs: &dyn FsProbe) -> DetectedInfo {
         has_rocm: has_rocm_runtime || has_rocm_smi,
         vulkan_devices,
         has_npu,
+        unified_memory: None,
+        memory_bytes: None,
     }
 }
 
-/// Plattform-Erkennung; `win32`/`darwin` folgen im nächsten Slice.
+/* ------------------------------------------------------------------ */
+/* Windows                                                            */
+/* ------------------------------------------------------------------ */
+
+/// Registry-Zweig der Grafikkartentreiber. `HardwareInformation.qwMemorySize`
+/// ist ein QWORD und damit auch jenseits von 4 GB korrekt (WMI-`AdapterRAM` ist
+/// ein UInt32 und kappt bei 4 GB).
+const PS_REGISTRY_VRAM: &str = r"$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'; Get-ChildItem $k -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc) { [pscustomobject]@{ DriverDesc=$p.DriverDesc; Vram=$p.'HardwareInformation.qwMemorySize' } } } | ConvertTo-Json -Compress";
+
+const PS_GPU: &str = "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,AdapterRAM,VideoProcessor | ConvertTo-Json -Compress";
+
+const PS_NPU: &str = "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'ComputeAccelerator' -or $_.FriendlyName -match 'NPU|Neural Processing|AI Boost|XDNA|Hexagon' } | Select-Object FriendlyName,Status,Class,InstanceId | ConvertTo-Json -Compress";
+
+/// `powershell(script)` im Original: dieselben Argumente, 15 s Frist.
+fn powershell(cmd: &dyn CommandRunner, script: &str) -> Option<String> {
+    cmd.run_with_timeout(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ],
+        Duration::from_secs(15),
+    )
+}
+
+/// `ConvertTo-Json` liefert bei genau einem Element ein Objekt statt eines
+/// Arrays; beides wird hier zur Liste normalisiert. Unparsbare Ausgabe ergibt
+/// eine leere Liste (`try { JSON.parse } catch {}` im Original).
+fn json_list(out: &str) -> Vec<serde_json::Value> {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(other) => vec![other],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `Number(v)` für JSON-Werte: Zahlen direkt, Strings über `parse::<f64>()`.
+/// `null`, fehlende Felder und Nicht-Zahlen ergeben `None` (im Original
+/// `NaN`/`0`, was an derselben Prüfung scheitert).
+fn json_number(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+/// String-Feld, wobei ein leerer Wert wie im Original „nicht vorhanden“ ist
+/// (`value || null`).
+fn json_text(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// JavaScript-Wahrheitswert eines JSON-Feldes (`!!value`): `false`, `null`,
+/// `0` und der leere String sind falsch, alles andere wahr.
+fn json_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+regex_static!(win_nvidia_re, r"(?i)nvidia");
+regex_static!(win_amd_re, r"(?i)amd|radeon");
+regex_static!(win_intel_re, r"(?i)intel|arc|iris");
+regex_static!(win_qualcomm_re, r"(?i)qualcomm|adreno");
+regex_static!(mac_apple_re, r"(?i)apple");
+regex_static!(mac_amd_re, r"(?i)amd|radeon");
+regex_static!(mac_intel_re, r"(?i)intel");
+regex_static!(
+    npu_looks_re,
+    r"(?i)\bNPU\b|Neural|AI Boost|XDNA|Hexagon|\bVPU\b|Vision Processing|Compute Accelerator"
+);
+regex_static!(
+    npu_noise_re,
+    r"(?i)USB|Input Device|\bHID\b|Root Hub|Composite|Bluetooth|Audio"
+);
+regex_static!(metal_in_json_re, r"(?i)metal");
+
+/// Hersteller eines Windows-Gerätenamens (Reihenfolge wie im Original).
+fn windows_vendor(name: &str) -> &'static str {
+    if win_nvidia_re().is_match(name) {
+        "NVIDIA"
+    } else if win_amd_re().is_match(name) {
+        "AMD"
+    } else if win_intel_re().is_match(name) {
+        "Intel"
+    } else if win_qualcomm_re().is_match(name) {
+        "Qualcomm"
+    } else {
+        "Unbekannt"
+    }
+}
+
+/// 1:1-Port von `detectWindows()` aus `electron/hardware.js`.
+///
+/// Vorrang wie im Original: `nvidia-smi` (echte Treiberdaten inkl. VRAM),
+/// Registry-`qwMemorySize` (QWORD, >4 GB korrekt), WMI-`AdapterRAM` (UInt32,
+/// nur Startwert), zuletzt die Namensschätzung für diskrete Karten. NPUs
+/// kommen aus der PnP-Geräteliste; USB-/HID-Geräte fallen dort raus, auch wenn
+/// die WMI-Abfrage sie liefert.
+#[must_use]
+pub fn detect_windows(cmd: &dyn CommandRunner) -> DetectedInfo {
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    let mut npus: Vec<NpuInfo> = Vec::new();
+
+    // 1) nvidia-smi: Name, VRAM, freier VRAM, Treiber, Compute-Capability
+    let mut nvidia_names: HashSet<String> = HashSet::new();
+    let smi = cmd
+        .run(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+        )
+        .filter(|out| !out.trim().is_empty());
+    if let Some(out) = smi {
+        for line in out.trim().split('\n') {
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            let Some(name) = parts.first().copied().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let total_mb = parse_number(parts.get(1).copied());
+            let free_mb = parse_number(parts.get(2).copied());
+            nvidia_names.insert(name.to_lowercase());
+            gpus.push(GpuInfo {
+                vendor: "NVIDIA".to_string(),
+                name: name.to_string(),
+                vram_bytes: mb_to_bytes(total_mb),
+                vram_free_bytes: mb_to_bytes(free_mb),
+                driver: non_empty(parts.get(3).copied()),
+                compute_cap: non_empty(parts.get(4).copied()),
+                source: "nvidia-smi".to_string(),
+                discrete: true,
+                backends: vec!["cuda".to_string(), "vulkan".to_string()],
+                vram_approx: None,
+                vram_source: None,
+                unified_memory: None,
+                metal: None,
+                vram_gb: None,
+                vram_label: None,
+            });
+        }
+    }
+
+    // 2) Registry: echter VRAM je Treiberbeschreibung
+    let mut registry: Vec<RegistryVramEntry> = Vec::new();
+    if let Some(out) = powershell(cmd, PS_REGISTRY_VRAM).filter(|out| !out.trim().is_empty()) {
+        for item in json_list(&out) {
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let Some(desc) = json_text(entry.get("DriverDesc")) else {
+                continue;
+            };
+            let Some(bytes) = json_number(entry.get("Vram")).filter(|bytes| *bytes > 0.0) else {
+                continue;
+            };
+            registry.push(RegistryVramEntry::new(
+                desc,
+                Some(bytes.round().max(0.0) as u64),
+            ));
+        }
+    }
+
+    // 3) WMI: alle Video-Controller, die nicht schon über smi bekannt sind
+    if let Some(out) = powershell(cmd, PS_GPU).filter(|out| !out.trim().is_empty()) {
+        for item in json_list(&out) {
+            let Some(controller) = item.as_object() else {
+                continue;
+            };
+            let name =
+                json_text(controller.get("Name")).unwrap_or_else(|| "Unbekannte GPU".to_string());
+            let name_lower = name.to_lowercase();
+            let known_nvidia = nvidia_names.iter().any(|known| {
+                let first = known.split(' ').next().unwrap_or("");
+                !first.is_empty() && name_lower.contains(first)
+            });
+            if known_nvidia {
+                continue;
+            }
+            if gpus.iter().any(|gpu| gpu.name == name) {
+                continue;
+            }
+
+            // AdapterRAM ist ein UInt32: Werte ab 4 GB sind gekappt, der Wert
+            // am Maximum ist deshalb unbrauchbar und fliegt raus.
+            let mut vram_bytes = json_number(controller.get("AdapterRAM"))
+                .filter(|bytes| *bytes > 0.0 && *bytes < 4_294_967_295.0)
+                .map(|bytes| bytes.round() as u64);
+            let mut vram_source = vram_bytes.map(|_| "wmi".to_string());
+            if let Some(reg_bytes) = pick_registry_vram(&name, &registry) {
+                if vram_bytes.is_none_or(|wmi| reg_bytes > wmi) {
+                    vram_bytes = Some(reg_bytes);
+                    vram_source = Some("registry".to_string());
+                }
+            }
+            let vendor = windows_vendor(&name);
+            let discrete = !is_integrated_for(Some(vendor), &name);
+            // Letzter Fallback: VRAM aus dem Gerätenamen schätzen, nur bei
+            // diskreten Karten (integrierte haben keinen eigenen Speicher).
+            if discrete && vram_bytes.is_none_or(|bytes| bytes < 1_073_741_824) {
+                if let Some(estimate) = estimate_vram_bytes_from_name(&name) {
+                    vram_bytes = Some(estimate);
+                    vram_source = Some("estimate".to_string());
+                }
+            }
+            gpus.push(GpuInfo {
+                vendor: vendor.to_string(),
+                name,
+                vram_bytes,
+                vram_free_bytes: None,
+                driver: json_text(controller.get("DriverVersion")),
+                compute_cap: None,
+                source: "wmi".to_string(),
+                discrete,
+                backends: match vendor {
+                    "NVIDIA" => vec!["cuda".to_string(), "vulkan".to_string()],
+                    "AMD" => vec!["rocm".to_string(), "vulkan".to_string()],
+                    "Intel" => vec![
+                        "vulkan".to_string(),
+                        "sycl".to_string(),
+                        "openvino".to_string(),
+                    ],
+                    _ => vec!["vulkan".to_string()],
+                },
+                vram_approx: Some(vram_source.as_deref() != Some("registry")),
+                vram_source,
+                unified_memory: None,
+                metal: None,
+                vram_gb: None,
+                vram_label: None,
+            });
+        }
+    }
+
+    // 4) NPU: PnP-Geräte der Klasse ComputeAccelerator bzw. mit NPU-Namen
+    if let Some(out) = powershell(cmd, PS_NPU).filter(|out| !out.trim().is_empty()) {
+        for item in json_list(&out) {
+            let Some(device) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = json_text(device.get("FriendlyName")) else {
+                continue;
+            };
+            let class = json_text(device.get("Class")).unwrap_or_default();
+            // Nur echte Beschleuniger: PnP-Klasse oder eindeutiger Name.
+            // USB-/HID-Geräte fallen hier raus, auch wenn die WMI-Abfrage sie
+            // liefert.
+            let is_accel_class = class == "ComputeAccelerator";
+            let looks_npu = npu_looks_re().is_match(&name);
+            let is_noise = npu_noise_re().is_match(&name);
+            if !is_accel_class && (!looks_npu || is_noise) {
+                continue;
+            }
+            if npus.iter().any(|npu| npu.name == name) {
+                continue;
+            }
+            let vendor = if win_intel_re().is_match(&name) {
+                "Intel"
+            } else if win_amd_re().is_match(&name) {
+                "AMD"
+            } else if win_qualcomm_re().is_match(&name) {
+                "Qualcomm"
+            } else {
+                "Unbekannt"
+            };
+            npus.push(NpuInfo {
+                vendor: vendor.to_string(),
+                name,
+                status: json_text(device.get("Status")),
+                pci_id: None,
+                usable_by: match vendor {
+                    "Intel" => "openvino",
+                    "AMD" => "ryzenai",
+                    _ => "experimental",
+                }
+                .to_string(),
+            });
+        }
+    }
+
+    let has_rocm = gpus.iter().any(|gpu| gpu.vendor == "AMD");
+    let vulkan_devices = gpus.iter().map(|gpu| gpu.name.clone()).collect();
+    let has_npu = !npus.is_empty();
+    DetectedInfo {
+        gpus,
+        npus,
+        notes: Vec::new(),
+        has_rocm,
+        vulkan_devices,
+        has_npu,
+        unified_memory: None,
+        memory_bytes: None,
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* macOS                                                              */
+/* ------------------------------------------------------------------ */
+
+/// 1:1-Port von `detectMac()` aus `electron/hardware.js`.
+///
+/// Apple Silicon hat Unified Memory: der „VRAM“ ist ein Anteil des
+/// System-Speichers (66 % wie im Original), die GPU gilt deshalb als nicht
+/// diskret und die Empfehlung geht auf Metal. Fehlt der Eintrag in
+/// `system_profiler`, wird auf Apple Silicon aus `sysctl`-Daten eine GPU
+/// erzeugt.
+#[must_use]
+pub fn detect_mac(cmd: &dyn CommandRunner, os: &dyn OsProbe) -> DetectedInfo {
+    let arch = os.arch();
+    let is_apple_silicon = arch == "arm64";
+    let brand = cmd
+        .run("sysctl", &["-n", "machdep.cpu.brand_string"])
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    let mem_bytes = cmd
+        .run("sysctl", &["-n", "hw.memsize"])
+        .and_then(|out| parse_int_prefix(&out))
+        .filter(|bytes| *bytes != 0)
+        .unwrap_or_else(|| os.total_mem_bytes());
+
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    let mut npus: Vec<NpuInfo> = Vec::new();
+    let mut notes: Vec<HardwareNote> = Vec::new();
+
+    let displays = cmd
+        .run_with_timeout(
+            "system_profiler",
+            &["SPDisplaysDataType", "-json"],
+            Duration::from_secs(20),
+        )
+        .filter(|out| !out.trim().is_empty())
+        .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
+        .and_then(|parsed| {
+            parsed
+                .get("SPDisplaysDataType")
+                .and_then(|value| value.as_array())
+                .cloned()
+        })
+        .unwrap_or_default();
+
+    for item in &displays {
+        let name = json_text(item.get("sppci_model"))
+            .or_else(|| json_text(item.get("_name")))
+            .unwrap_or_else(|| "GPU".to_string());
+        let vram_text = json_text(item.get("spdisplays_vram"))
+            .or_else(|| json_text(item.get("spdisplays_vram_shared")))
+            .unwrap_or_default();
+        // `vram` ist eine GB-Angabe als Text ("8 GB"); 0 ist im Original falsch
+        // und bedeutet „kein VRAM erkannt“.
+        let vram = parse_number(Some(vram_text.as_str())).filter(|gb| *gb != 0.0);
+        // Metal steht als „Supported“/true in den Feldern oder irgendwo im
+        // JSON des Eintrags (im Original `JSON.stringify(d)`).
+        let serialized = serde_json::to_string(item).unwrap_or_default();
+        let metal = json_truthy(item.get("spdisplays_mtlsupport"))
+            || json_truthy(item.get("spdisplays_metal"))
+            || metal_in_json_re().is_match(&serialized);
+        let vendor = if mac_apple_re().is_match(&name) {
+            "Apple"
+        } else if mac_amd_re().is_match(&name) {
+            "AMD"
+        } else if mac_intel_re().is_match(&name) {
+            "Intel"
+        } else {
+            "Unbekannt"
+        };
+        let vram_bytes = if is_apple_silicon {
+            Some(sixty_six_percent(mem_bytes))
+        } else {
+            vram.map(|gb| (gb * BYTES_PER_GB).round().max(0.0) as u64)
+        };
+        gpus.push(GpuInfo {
+            vendor: vendor.to_string(),
+            name,
+            vram_bytes,
+            vram_free_bytes: None,
+            driver: None,
+            compute_cap: None,
+            source: "system_profiler".to_string(),
+            discrete: !is_apple_silicon,
+            backends: vec!["metal".to_string()],
+            vram_approx: Some(is_apple_silicon),
+            vram_source: None,
+            unified_memory: Some(is_apple_silicon),
+            metal: Some(metal),
+            vram_gb: None,
+            vram_label: None,
+        });
+    }
+
+    if gpus.is_empty() && is_apple_silicon {
+        let name = if brand.is_empty() {
+            "Apple Silicon".to_string()
+        } else {
+            brand
+        };
+        gpus.push(GpuInfo {
+            vendor: "Apple".to_string(),
+            name: format!("{name} (GPU)"),
+            vram_bytes: Some(sixty_six_percent(mem_bytes)),
+            vram_free_bytes: None,
+            driver: None,
+            compute_cap: None,
+            source: "sysctl".to_string(),
+            discrete: false,
+            backends: vec!["metal".to_string()],
+            vram_approx: Some(true),
+            vram_source: None,
+            unified_memory: Some(true),
+            metal: Some(true),
+            vram_gb: None,
+            vram_label: None,
+        });
+    }
+
+    if is_apple_silicon {
+        npus.push(NpuInfo {
+            vendor: "Apple".to_string(),
+            name: "Apple Neural Engine (ANE)".to_string(),
+            status: Some("vorhanden".to_string()),
+            pci_id: None,
+            usable_by: "info".to_string(),
+        });
+        notes.push(HardwareNote::key("hw.note.appleNeuralEngine", Vec::new()));
+    }
+
+    DetectedInfo {
+        gpus,
+        npus,
+        notes,
+        has_rocm: false,
+        vulkan_devices: Vec::new(),
+        has_npu: is_apple_silicon,
+        unified_memory: Some(is_apple_silicon),
+        memory_bytes: Some(mem_bytes),
+    }
+}
+
+/// Anteil des Unified Memory, den das Original als GPU-VRAM rechnet.
+fn sixty_six_percent(mem_bytes: u64) -> u64 {
+    (mem_bytes as f64 * 0.66).round().max(0.0) as u64
+}
+
+/// `win32`/`darwin` wie im Original: Linux, Windows und macOS haben je einen
+/// eigenen Pfad; alles andere ergibt einen Fehler, den `scan_hardware` in eine
+/// Notiz verwandelt.
 fn detect(
     cmd: &dyn CommandRunner,
     fs: &dyn FsProbe,
-    platform: &str,
+    os: &dyn OsProbe,
 ) -> Result<DetectedInfo, DetectError> {
-    match platform {
+    match os.platform().as_str() {
+        "win32" => Ok(detect_windows(cmd)),
+        "darwin" => Ok(detect_mac(cmd, os)),
         "linux" => Ok(detect_linux(cmd, fs)),
         other => Err(DetectError::UnsupportedPlatform(other.to_string())),
     }
@@ -1696,7 +2210,7 @@ pub fn scan_hardware(cmd: &dyn CommandRunner, fs: &dyn FsProbe, os: &dyn OsProbe
     let total_mem_bytes = os.total_mem_bytes();
     let free_mem_bytes = os.free_mem_bytes();
 
-    let detected = match detect(cmd, fs, &platform) {
+    let detected = match detect(cmd, fs, os) {
         Ok(detected) => detected,
         Err(err) => DetectedInfo {
             gpus: Vec::new(),
@@ -1708,8 +2222,13 @@ pub fn scan_hardware(cmd: &dyn CommandRunner, fs: &dyn FsProbe, os: &dyn OsProbe
             has_rocm: false,
             vulkan_devices: Vec::new(),
             has_npu: false,
+            unified_memory: None,
+            memory_bytes: None,
         },
     };
+
+    let unified_memory = detected.unified_memory;
+    let memory_bytes = detected.memory_bytes;
 
     let mut scan = HardwareScan {
         platform: platform.clone(),
@@ -1734,6 +2253,8 @@ pub fn scan_hardware(cmd: &dyn CommandRunner, fs: &dyn FsProbe, os: &dyn OsProbe
         },
         model_budget_gb: 0.0,
         model_budget_source: String::new(),
+        unified_memory,
+        memory_bytes,
     };
 
     for gpu in &mut scan.gpus {
@@ -2206,6 +2727,10 @@ NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
     /// installiert“ (`None`).
     struct FakeCommands {
         answers: Vec<(String, Option<String>)>,
+        /// Treffer auch, wenn der Schlüssel irgendwo in der Kommandozeile
+        /// steht — nötig für PowerShell-Skripte, deren Volltext als Argument
+        /// ankommt.
+        fragments: bool,
     }
 
     impl FakeCommands {
@@ -2213,8 +2738,16 @@ NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
             Self {
                 answers: answers
                     .iter()
-                    .map(|(key, out)| ((*key).to_string(), out.map(str::to_string)))
+                    .map(|(key, value)| ((*key).to_string(), value.map(str::to_string)))
                     .collect(),
+                fragments: false,
+            }
+        }
+
+        fn by_fragment(answers: &[(&str, Option<&str>)]) -> Self {
+            Self {
+                fragments: true,
+                ..Self::new(answers)
             }
         }
     }
@@ -2226,10 +2759,21 @@ NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
             } else {
                 format!("{cmd} {}", args.join(" "))
             };
-            self.answers
+            let exact = self
+                .answers
                 .iter()
-                .find(|(key, _)| *key == cmd || *key == full)
-                .and_then(|(_, out)| out.clone())
+                .find(|(key, _)| *key == cmd || *key == full);
+            if let Some((_, out)) = exact {
+                return out.clone();
+            }
+            if self.fragments {
+                return self
+                    .answers
+                    .iter()
+                    .find(|(key, _)| full.contains(key.as_str()))
+                    .and_then(|(_, out)| out.clone());
+            }
+            None
         }
     }
 
@@ -2326,6 +2870,11 @@ NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)";
         fn platform(mut self, platform: &str, os_type: &str) -> Self {
             self.platform = platform.to_string();
             self.os_type = os_type.to_string();
+            self
+        }
+
+        fn arch(mut self, arch: &str) -> Self {
+            self.arch = arch.to_string();
             self
         }
     }
@@ -2595,12 +3144,14 @@ Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c
     }
 
     #[test]
-    fn scan_erzeugt_notiz_wenn_die_erkennung_nicht_unterstuetzt_ist() {
-        for (platform, os_type) in [("win32", "Windows_NT"), ("darwin", "Darwin")] {
+    fn scan_erzeugt_notiz_wenn_die_plattform_unbekannt_ist() {
+        // win32 und darwin haben eigene Pfade; nur fremde Plattformen landen
+        // im Fehlerzweig von scan().
+        for platform in ["freebsd", "android"] {
             let scan = scan_hardware(
                 &FakeCommands::new(&[]),
                 &FakeFs::default(),
-                &FakeOs::linux(16 * GB, GB).platform(platform, os_type),
+                &FakeOs::linux(16 * GB, GB).platform(platform, "FreeBSD"),
             );
 
             assert!(scan.gpus.is_empty());
@@ -2655,6 +3206,425 @@ Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c
 
         let text = serde_json::to_value(HardwareNote::text("kaputt")).expect("serialisierbar");
         assert_eq!(text, serde_json::Value::String("kaputt".to_string()));
+    }
+
+    /* --------------------------- detect_windows --------------------------- */
+
+    /// Typische nvidia-smi-Ausgabe unter Windows (`noheader,nounits`, MiB).
+    const WIN_SMI_4070TI: &str = "NVIDIA GeForce RTX 4070 Ti, 12282, 11234, 551.86, 8.9";
+
+    /// `Get-CimInstance Win32_VideoController | ConvertTo-Json` mit drei
+    /// Controllern: die NVIDIA steht zusätzlich in nvidia-smi, die UHD ist eine
+    /// iGPU mit UInt32-AdapterRAM, der Basic-Adapter hat gar keinen VRAM.
+    const WIN_GPU_JSON: &str = r#"[
+      {"Name":"NVIDIA GeForce RTX 4070 Ti","DriverVersion":"31.0.15.4680","AdapterRAM":4293918720,"VideoProcessor":"NVIDIA GeForce RTX 4070 Ti"},
+      {"Name":"Intel(R) UHD Graphics 770","DriverVersion":"31.0.101.5333","AdapterRAM":1073741824,"VideoProcessor":"Intel(R) UHD Graphics Family"},
+      {"Name":"Microsoft Basic Display Adapter","DriverVersion":"10.0.19041.1","AdapterRAM":0,"VideoProcessor":"Microsoft Basic Render Driver"}
+    ]"#;
+
+    /// `Get-PnpDevice`: ein echter Beschleuniger, ein USB-Gerät mit
+    /// NPU-Wortlaut (Rauschen) und ein NPU-Treiber ohne Beschleuniger-Klasse.
+    const WIN_NPU_JSON: &str = r#"[
+      {"FriendlyName":"Intel(R) AI Boost","Status":"OK","Class":"ComputeAccelerator","InstanceId":"PCI\\VEN_8086&DEV_7D1D"},
+      {"FriendlyName":"USB Input Device (NPU helper)","Status":"OK","Class":"USB","InstanceId":"USB\\VID_046D"},
+      {"FriendlyName":"Microsoft Hexagon NPU","Status":"OK","Class":"SoftwareDevice","InstanceId":"SWD\\MSHEXAGON"}
+    ]"#;
+
+    #[test]
+    fn windows_erkennt_nvidia_aus_smi_und_wmi_rest_als_integriert() {
+        let cmd = FakeCommands::by_fragment(&[
+            ("nvidia-smi", Some(WIN_SMI_4070TI)),
+            ("Win32_VideoController", Some(WIN_GPU_JSON)),
+        ]);
+        let detected = detect_windows(&cmd);
+
+        assert_eq!(detected.gpus.len(), 3, "smi-GPU plus zwei WMI-Controller");
+        let nvidia = &detected.gpus[0];
+        assert_eq!(nvidia.vendor, "NVIDIA");
+        assert_eq!(nvidia.source, "nvidia-smi");
+        assert_eq!(nvidia.vram_bytes, Some(12_282 * 1024 * 1024));
+        assert_eq!(nvidia.vram_free_bytes, Some(11_234 * 1024 * 1024));
+        assert_eq!(nvidia.driver.as_deref(), Some("551.86"));
+        assert_eq!(nvidia.compute_cap.as_deref(), Some("8.9"));
+        assert!(nvidia.discrete);
+        assert!(nvidia.vram_source.is_none(), "smi-GPUs tragen keine Quelle");
+
+        let igpu = detected
+            .gpus
+            .iter()
+            .find(|gpu| gpu.name.contains("UHD Graphics 770"))
+            .expect("iGPU aus WMI");
+        assert_eq!(igpu.vendor, "Intel");
+        assert!(!igpu.discrete, "UHD 770 ist eine iGPU");
+        assert_eq!(igpu.vram_bytes, Some(GB), "AdapterRAM als Startwert");
+        assert_eq!(igpu.vram_source.as_deref(), Some("wmi"));
+        assert_eq!(igpu.vram_approx, Some(true));
+        assert_eq!(igpu.driver.as_deref(), Some("31.0.101.5333"));
+        assert_eq!(
+            igpu.backends,
+            vec![
+                "vulkan".to_string(),
+                "sycl".to_string(),
+                "openvino".to_string()
+            ]
+        );
+
+        let basic = detected
+            .gpus
+            .iter()
+            .find(|gpu| gpu.name.contains("Basic Display"))
+            .expect("Basic-Adapter aus WMI");
+        assert_eq!(basic.vendor, "Unbekannt");
+        assert!(!basic.discrete, "Basic-Display teilt den Hauptspeicher");
+        assert_eq!(basic.vram_bytes, None, "AdapterRAM 0 ist kein VRAM");
+        assert!(basic.vram_source.is_none());
+        assert_eq!(basic.vram_approx, Some(true));
+
+        assert!(!detected.has_rocm);
+        assert_eq!(detected.vulkan_devices.len(), 3);
+        assert!(detected.notes.is_empty(), "Windows meldet keine Notizen");
+    }
+
+    #[test]
+    fn windows_nutzt_registry_vram_statt_gekapptem_adapterram() {
+        // AdapterRAM ist mit ~4 GB gekappt, die Registry kennt die echten 20 GB.
+        let gpu_json = r#"{"Name":"AMD Radeon RX 7900 XT","DriverVersion":"31.0.24033.1003","AdapterRAM":4293918720,"VideoProcessor":"AMD Radeon Graphics Processor (0x744C)"}"#;
+        let registry_json = r#"{"DriverDesc":"AMD Radeon RX 7900 XT","Vram":21474836480}"#;
+        let cmd = FakeCommands::by_fragment(&[
+            ("Win32_VideoController", Some(gpu_json)),
+            ("qwMemorySize", Some(registry_json)),
+        ]);
+        let detected = detect_windows(&cmd);
+
+        assert_eq!(detected.gpus.len(), 1);
+        let gpu = &detected.gpus[0];
+        assert_eq!(gpu.vendor, "AMD");
+        assert!(gpu.discrete);
+        assert_eq!(gpu.vram_bytes, Some(20 * GB), "Registry gewinnt");
+        assert_eq!(gpu.vram_source.as_deref(), Some("registry"));
+        assert_eq!(gpu.vram_approx, Some(false), "Registry-Wert ist exakt");
+        assert!(detected.has_rocm, "AMD-GPU zählt als ROCm-Kandidat");
+        assert_eq!(
+            detected.vulkan_devices,
+            vec!["AMD Radeon RX 7900 XT".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_verwirft_adapterram_am_uint32_maximum_und_schaetzt_aus_dem_namen() {
+        let gpu_json = r#"{"Name":"NVIDIA GeForce RTX 4060 Ti","DriverVersion":"551.86","AdapterRAM":4294967295}"#;
+        let detected = detect_windows(&FakeCommands::by_fragment(&[(
+            "Win32_VideoController",
+            Some(gpu_json),
+        )]));
+
+        let gpu = &detected.gpus[0];
+        assert_eq!(
+            gpu.vram_bytes,
+            Some(8 * GB),
+            "Name-Schätzung ersetzt den unbrauchbaren UInt32-Wert"
+        );
+        assert_eq!(gpu.vram_source.as_deref(), Some("estimate"));
+        assert_eq!(gpu.vram_approx, Some(true));
+    }
+
+    #[test]
+    fn windows_erkennt_npu_und_verwirft_usb_geraete() {
+        let cmd = FakeCommands::by_fragment(&[("Get-PnpDevice", Some(WIN_NPU_JSON))]);
+        let detected = detect_windows(&cmd);
+
+        assert_eq!(detected.npus.len(), 2, "USB-Gerät fällt raus");
+        let boost = &detected.npus[0];
+        assert_eq!(boost.vendor, "Intel");
+        assert_eq!(boost.name, "Intel(R) AI Boost");
+        assert_eq!(boost.status.as_deref(), Some("OK"));
+        assert_eq!(boost.usable_by, "openvino");
+        assert!(boost.pci_id.is_none());
+
+        let hexagon = &detected.npus[1];
+        assert_eq!(hexagon.usable_by, "experimental");
+        assert!(detected.has_npu);
+        assert!(detected.gpus.is_empty());
+    }
+
+    #[test]
+    fn windows_leere_und_kaputte_ausgaben_ergeben_keine_gpus() {
+        // Vorhandene, aber unbrauchbare Ausgaben: leere Strings und kaputtes
+        // JSON dürfen keine Panik und keine Phantom-GPU erzeugen.
+        let broken = FakeCommands::by_fragment(&[
+            ("nvidia-smi", Some("")),
+            ("Win32_VideoController", Some("kein json")),
+            ("qwMemorySize", Some("{kaputt")),
+            ("Get-PnpDevice", Some("[]")),
+        ]);
+        for cmd in [&broken, &FakeCommands::new(&[])] {
+            let detected = detect_windows(cmd);
+            assert!(detected.gpus.is_empty());
+            assert!(detected.npus.is_empty());
+            assert!(detected.notes.is_empty());
+            assert!(!detected.has_npu);
+            assert!(!detected.has_rocm);
+            assert!(detected.vulkan_devices.is_empty());
+            assert!(detected.unified_memory.is_none());
+            assert!(detected.memory_bytes.is_none());
+        }
+    }
+
+    /* ----------------------------- detect_mac ----------------------------- */
+
+    const MAC_APPLE_SILICON_JSON: &str = r#"{
+      "SPDisplaysDataType" : [
+        {
+          "_name" : "Apple M3 Pro",
+          "sppci_model" : "Apple M3 Pro",
+          "spdisplays_metal" : "Supported, feature set macOS GPUFamily2 v1",
+          "spdisplays_mtlsupport" : "Supported",
+          "spdisplays_vram" : "18 GB",
+          "spdisplays_vram_shared" : "18 GB"
+        }
+      ]
+    }"#;
+
+    const MAC_INTEL_DGPU_JSON: &str = r#"{
+      "SPDisplaysDataType" : [
+        {
+          "sppci_model" : "AMD Radeon Pro 5500M",
+          "spdisplays_mtlsupport" : "Supported",
+          "spdisplays_vram" : "4 GB"
+        }
+      ]
+    }"#;
+
+    const MAC_MEM_BYTES: u64 = 19_327_352_832;
+
+    fn mac_commands(arch_mem: u64, displays: &str) -> FakeCommands {
+        let mem = format!("{arch_mem}\n");
+        FakeCommands::by_fragment(&[
+            ("sysctl -n machdep.cpu.brand_string", Some("Apple M3 Pro\n")),
+            ("sysctl -n hw.memsize", Some(mem.as_str())),
+            ("system_profiler", Some(displays)),
+        ])
+    }
+
+    fn mac_os(arch: &str) -> FakeOs {
+        FakeOs::linux(MAC_MEM_BYTES, GB)
+            .platform("darwin", "Darwin")
+            .arch(arch)
+    }
+
+    #[test]
+    fn mac_apple_silicon_nutzt_unified_memory_und_erkennt_metal() {
+        let detected = detect_mac(
+            &mac_commands(MAC_MEM_BYTES, MAC_APPLE_SILICON_JSON),
+            &mac_os("arm64"),
+        );
+
+        assert_eq!(detected.gpus.len(), 1);
+        let gpu = &detected.gpus[0];
+        assert_eq!(gpu.vendor, "Apple");
+        assert_eq!(gpu.name, "Apple M3 Pro");
+        assert_eq!(gpu.source, "system_profiler");
+        assert!(
+            !gpu.discrete,
+            "Apple Silicon ist Unified Memory, keine diskrete Karte"
+        );
+        assert_eq!(
+            gpu.vram_bytes,
+            Some(12_756_052_869),
+            "66 % des System-RAM, gerundet wie im Original"
+        );
+        assert_eq!(gpu.vram_approx, Some(true));
+        assert_eq!(gpu.unified_memory, Some(true));
+        assert_eq!(gpu.metal, Some(true));
+        assert_eq!(gpu.backends, vec!["metal".to_string()]);
+
+        assert_eq!(detected.npus.len(), 1);
+        assert_eq!(detected.npus[0].vendor, "Apple");
+        assert_eq!(detected.npus[0].name, "Apple Neural Engine (ANE)");
+        assert_eq!(detected.npus[0].status.as_deref(), Some("vorhanden"));
+        assert_eq!(detected.npus[0].usable_by, "info");
+        assert_eq!(
+            detected.notes,
+            vec![HardwareNote::key("hw.note.appleNeuralEngine", Vec::new())]
+        );
+        assert!(detected.has_npu);
+        assert!(!detected.has_rocm);
+        assert!(detected.vulkan_devices.is_empty());
+        assert_eq!(detected.unified_memory, Some(true));
+        assert_eq!(detected.memory_bytes, Some(MAC_MEM_BYTES));
+    }
+
+    #[test]
+    fn mac_intel_liest_vram_einer_diskreten_karte_aus_system_profiler() {
+        let detected = detect_mac(
+            &mac_commands(MAC_MEM_BYTES, MAC_INTEL_DGPU_JSON),
+            &mac_os("x64"),
+        );
+
+        assert_eq!(detected.gpus.len(), 1);
+        let gpu = &detected.gpus[0];
+        assert_eq!(gpu.vendor, "AMD");
+        assert!(gpu.discrete, "Intel-Macs mit dGPU sind diskret");
+        assert_eq!(gpu.vram_bytes, Some(4 * GB));
+        assert_eq!(gpu.vram_approx, Some(false));
+        assert_eq!(gpu.unified_memory, Some(false));
+        assert_eq!(gpu.metal, Some(true));
+        assert!(detected.npus.is_empty());
+        assert!(detected.notes.is_empty(), "kein ANE ohne Apple Silicon");
+        assert!(!detected.has_npu);
+        assert_eq!(detected.unified_memory, Some(false));
+        assert_eq!(detected.memory_bytes, Some(MAC_MEM_BYTES));
+    }
+
+    #[test]
+    fn mac_apple_silicon_ohne_system_profiler_faellt_auf_sysctl_zurueck() {
+        let cmd = FakeCommands::by_fragment(&[
+            ("sysctl -n machdep.cpu.brand_string", Some("Apple M2\n")),
+            ("sysctl -n hw.memsize", Some("17179869184\n")),
+            ("system_profiler", Some("")),
+        ]);
+        let detected = detect_mac(&cmd, &mac_os("arm64"));
+
+        assert_eq!(detected.gpus.len(), 1, "Ersatz-GPU aus sysctl");
+        let gpu = &detected.gpus[0];
+        assert_eq!(gpu.name, "Apple M2 (GPU)");
+        assert_eq!(gpu.source, "sysctl");
+        assert_eq!(gpu.vram_bytes, Some(11_338_713_661));
+        assert_eq!(gpu.vram_approx, Some(true));
+        assert_eq!(gpu.unified_memory, Some(true));
+        assert_eq!(gpu.metal, Some(true));
+        assert!(detected.has_npu);
+        assert_eq!(detected.memory_bytes, Some(17_179_869_184));
+    }
+
+    #[test]
+    fn mac_kaputtes_json_ergibt_auf_intel_keine_gpu() {
+        let cmd = FakeCommands::by_fragment(&[
+            ("sysctl -n hw.memsize", Some("17179869184\n")),
+            ("system_profiler", Some("kein json")),
+        ]);
+        let detected = detect_mac(&cmd, &mac_os("x64"));
+
+        assert!(detected.gpus.is_empty());
+        assert!(detected.npus.is_empty());
+        assert!(detected.notes.is_empty());
+        assert!(!detected.has_npu);
+        assert_eq!(detected.unified_memory, Some(false));
+        assert_eq!(
+            detected.memory_bytes,
+            Some(17_179_869_184),
+            "sysctl-Wert gewinnt gegen os.totalmem()"
+        );
+    }
+
+    /* ------------------- scan_hardware über die Plattform-Weiche ------------------- */
+
+    #[test]
+    fn scan_windows_nimmt_das_registry_budget_und_empfiehlt_vulkan() {
+        let gpu_json = r#"[
+          {"Name":"AMD Radeon RX 7900 XT","DriverVersion":"31.0.24033.1003","AdapterRAM":4293918720},
+          {"Name":"Intel(R) UHD Graphics 770","DriverVersion":"31.0.101.5333","AdapterRAM":1073741824}
+        ]"#;
+        let registry_json = r#"{"DriverDesc":"AMD Radeon RX 7900 XT","Vram":21474836480}"#;
+        let cmd = FakeCommands::by_fragment(&[
+            ("Win32_VideoController", Some(gpu_json)),
+            ("qwMemorySize", Some(registry_json)),
+        ]);
+        let scan = scan_hardware(
+            &cmd,
+            &FakeFs::default(),
+            &FakeOs::linux(32 * GB, 8 * GB).platform("win32", "Windows_NT"),
+        );
+
+        assert_eq!(scan.platform, "win32");
+        assert!(scan.os_name.starts_with("Windows "));
+        assert_eq!(scan.gpus.len(), 2);
+        assert_eq!(scan.model_budget_gb, 20.0, "Registry-VRAM der 7900 XT");
+        assert_eq!(scan.model_budget_source, "VRAM: AMD Radeon RX 7900 XT");
+        assert_eq!(scan.recommendation.primary, "win-vulkan");
+        assert!(scan.unified_memory.is_none());
+        assert!(scan.memory_bytes.is_none());
+
+        let dgpu = scan
+            .gpus
+            .iter()
+            .find(|gpu| gpu.name.contains("7900 XT"))
+            .expect("dGPU");
+        let json = serde_json::to_value(dgpu).expect("serialisierbar");
+        assert_eq!(json["vramSource"], "registry");
+        assert_eq!(json["vramApprox"], false);
+        let scan_json = serde_json::to_value(&scan).expect("serialisierbar");
+        assert!(
+            scan_json.get("unifiedMemory").is_none(),
+            "Windows liefert kein unifiedMemory: {scan_json}"
+        );
+    }
+
+    #[test]
+    fn windows_verwirft_wmi_eintraege_die_nvidia_smi_schon_meldet() {
+        // 1:1 wie im Original: sobald nvidia-smi eine Karte meldet, fallen ALLE
+        // WMI-Controller mit demselben ersten Wort ("NVIDIA") raus — auch eine
+        // zweite, von smi nicht gesehene Karte.
+        let gpu_json = r#"[
+          {"Name":"NVIDIA GeForce RTX 4070 Ti","DriverVersion":"31.0.15.4680","AdapterRAM":4293918720},
+          {"Name":"NVIDIA GeForce RTX 4060 Ti","DriverVersion":"31.0.15.4680","AdapterRAM":4293918720}
+        ]"#;
+        let cmd = FakeCommands::by_fragment(&[
+            ("nvidia-smi", Some(WIN_SMI_4070TI)),
+            ("Win32_VideoController", Some(gpu_json)),
+        ]);
+        let detected = detect_windows(&cmd);
+
+        assert_eq!(detected.gpus.len(), 1, "nur die smi-GPU bleibt");
+        assert_eq!(detected.gpus[0].source, "nvidia-smi");
+
+        // Ohne smi bleiben beide WMI-Karten erhalten.
+        let without_smi = detect_windows(&FakeCommands::by_fragment(&[(
+            "Win32_VideoController",
+            Some(gpu_json),
+        )]));
+        assert_eq!(without_smi.gpus.len(), 2);
+    }
+
+    #[test]
+    fn scan_mac_setzt_unified_memory_und_memory_bytes() {
+        let scan = scan_hardware(
+            &mac_commands(MAC_MEM_BYTES, MAC_APPLE_SILICON_JSON),
+            &FakeFs::default(),
+            &mac_os("arm64"),
+        );
+
+        assert_eq!(scan.platform, "darwin");
+        assert_eq!(scan.recommendation.primary, "macos-arm64");
+        assert_eq!(scan.unified_memory, Some(true));
+        assert_eq!(scan.memory_bytes, Some(MAC_MEM_BYTES));
+        assert_eq!(scan.total_mem_gb, 18.0);
+        assert_eq!(scan.model_budget_gb, 9.9, "iGPU-only: 18 GB * 0.55 = 9.9");
+        assert_eq!(
+            scan.model_budget_source,
+            "RAM (integrierte GPU, geteilter Speicher)"
+        );
+
+        let json = serde_json::to_value(&scan).expect("serialisierbar");
+        assert_eq!(json["unifiedMemory"], true);
+        assert_eq!(json["memoryBytes"], MAC_MEM_BYTES);
+        assert_eq!(json["gpus"][0]["unifiedMemory"], true);
+        assert_eq!(json["gpus"][0]["metal"], true);
+        assert_eq!(json["gpus"][0]["vramApprox"], true);
+    }
+
+    #[test]
+    fn scan_mac_intel_empfiehlt_den_x64_build() {
+        let scan = scan_hardware(
+            &mac_commands(MAC_MEM_BYTES, MAC_INTEL_DGPU_JSON),
+            &FakeFs::default(),
+            &mac_os("x64"),
+        );
+
+        assert_eq!(scan.recommendation.primary, "macos-x64");
+        assert_eq!(scan.model_budget_gb, 4.0, "4-GB-dGPU bestimmt das Budget");
+        assert_eq!(scan.model_budget_source, "VRAM: AMD Radeon Pro 5500M");
+        assert_eq!(scan.unified_memory, Some(false));
     }
 
     /* ------------------------- reale Sonden ------------------------- */
