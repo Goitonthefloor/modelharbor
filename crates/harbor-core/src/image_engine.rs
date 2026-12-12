@@ -1,19 +1,22 @@
-//! Engine-Lebenszyklus des Bilder-Tabs — `electron/image-service.js` ohne Job-Runner.
+//! Engine-Lebenszyklus des Bilder-Tabs — `electron/image-service.js` ohne
+//! Install-/Download-Orchestrierung.
 //!
 //! Portiert: HTTP-Bausteine (`request`/`httpJson`/`httpBuffer`), ComfyUI-Sonde
 //! samt 8-Sekunden-Zwischenspeicher (`comfyProbe`, `refreshComfy`, `checkComfy`,
 //! `comfyCheckpointsList`), Prozessstart (`startComfyLocal`, `startSd`),
 //! Beenden (`stopEngine`), Log-Ring (`pushEngineLog`, `attachLogs`), `engineEnv`,
-//! `waitHttp`, `findPython` und `randomToken`.
+//! `waitHttp`, `findPython`, `randomToken` und die Job-Runner (`runJob`,
+//! `runSdJob`, `runNcnnJob`, `runTelaJob`, `runComfyJob`).
 //!
-//! Nicht Teil dieses Slices: die Job-Runner (`runSdJob` …) und die
-//! Install-/Download-Orchestrierung. Electron-Gebundenes (`nativeImage`,
+//! Nicht Teil dieses Slices: die Install-/Download-Orchestrierung (liegt in
+//! [`crate::image_service_orchestration`]). Electron-Gebundenes (`nativeImage`,
 //! `child.kill` aus Electron-Sicht) bleibt draußen — Prozesse laufen über den
 //! injizierbaren [`EngineSpawner`], damit Tests ohne echte Prozesse auskommen.
 //!
-//! Parität: Uhrzeit (`Date.now()`) und Zwischenspeicher-Zeitpunkt kommen von
-//! außen (`now_ms`), Fristen stecken in [`EngineTimings`]. Abweichungen sind an
-//! der jeweiligen Stelle kommentiert.
+//! Parität: Uhrzeit (`Date.now()`), Zwischenspeicher-Zeitpunkt, Zufalls-Seeds
+//! und das temporäre Verzeichnis kommen von außen (`JobContext`), Fristen
+//! stecken in [`JobTimings`]. Abweichungen sind an der jeweiligen Stelle
+//! kommentiert.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -23,14 +26,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
-use crate::image_download::is_model_installed;
+use crate::image_download::{self, is_model_installed};
 use crate::image_logic::{self, HwInfo, Verdict};
 use crate::image_service::{self, ImageServiceError, ImageSettings};
 use crate::image_service_orchestration::{
-    ComfyState, EngineRunState, EngineState, ImageServiceState, SD_ENGINE,
+    refresh_gallery_version, ComfyState, EngineRunState, EngineState, GenerateTarget,
+    ImageServiceState, CKPT_PREFIX, COMFY_ENGINE, NCNN_ENGINE, SD_ENGINE, TELA_ENGINE,
 };
 
 /* ------------------------------ Konstanten ------------------------------ */
@@ -40,6 +44,12 @@ pub const MAX_LOG_LINES: usize = 300;
 
 /// `pushEngineLog` kappt jede Zeile auf 500 Zeichen.
 pub const MAX_LOG_CHARS: usize = 500;
+
+/// Rohpuffer der stderr-Ausgabe (`tail.slice(-4000)` im Original).
+pub const TAIL_CHARS: usize = 4000;
+
+/// Fehlertext eines Prozesses wird auf die letzten 800 Zeichen gekappt.
+pub const TAIL_ERROR_CHARS: usize = 800;
 
 /// Der ComfyUI-Start sammelt nur 120 Zeilen à 300 Zeichen.
 pub const COMFY_LOG_LINES: usize = 120;
@@ -676,6 +686,15 @@ pub trait EngineProcess: Send + Sync {
     fn kill(&self, force: bool);
     /// Seit dem letzten Aufruf gelesene Ausgabezeilen.
     fn drain_logs(&self) -> Vec<String>;
+    /// Exit-Code, sobald der Prozess beendet ist (im JS das `exit`-Ereignis).
+    /// Vorgabe `None`: der Doppel kennt keinen Code.
+    fn exit_status(&self) -> Option<i32> {
+        None
+    }
+    /// Rohe stderr-Ausgabe, letzte 4000 Zeichen — im Original der `tail`.
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
 }
 
 /// Startet Engines. Tests setzen einen Doppel ein; die Vorgabe startet echte
@@ -733,18 +752,24 @@ impl EngineSpawner for SystemEngineSpawner {
             pid: child.id(),
             killed: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            exit_code: Mutex::new(None),
             logs: Mutex::new(Vec::new()),
+            stderr: Mutex::new(String::new()),
         });
 
         if let Some(stdout) = child.stdout.take() {
-            pump(Arc::clone(&process), stdout);
+            pump(Arc::clone(&process), stdout, false);
         }
         if let Some(stderr) = child.stderr.take() {
-            pump(Arc::clone(&process), stderr);
+            pump(Arc::clone(&process), stderr, true);
         }
         let exited = Arc::clone(&process);
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
+            if let Ok(mut code) = exited.exit_code.lock() {
+                // `exit`-Ereignis im Original: Code, bei Signal `null`.
+                *code = status.ok().and_then(|status| status.code());
+            }
             exited.exited.store(true, Ordering::SeqCst);
         });
 
@@ -763,11 +788,25 @@ impl EngineSpawner for SystemEngineSpawner {
     }
 }
 
-/// Liest eine Pipe zeilenweise in den Log-Puffer des Prozesses.
-fn pump(process: Arc<StdEngineProcess>, pipe: impl Read + Send + 'static) {
+/// Liest eine Pipe zeilenweise in den Log-Puffer des Prozesses; stderr landet
+/// zusätzlich roh im `tail` (letzte [`TAIL_CHARS`] Zeichen).
+fn pump(process: Arc<StdEngineProcess>, pipe: impl Read + Send + 'static, keep_tail: bool) {
     std::thread::spawn(move || {
         for line in BufReader::new(pipe).lines() {
             let Ok(line) = line else { break };
+            if keep_tail {
+                if let Ok(mut tail) = process.stderr.lock() {
+                    tail.push_str(&line);
+                    tail.push('\n');
+                    if tail.len() > TAIL_CHARS {
+                        let cut = tail.len() - TAIL_CHARS;
+                        let cut = (cut..tail.len())
+                            .find(|index| tail.is_char_boundary(*index))
+                            .unwrap_or(cut);
+                        tail.drain(..cut);
+                    }
+                }
+            }
             if let Ok(mut logs) = process.logs.lock() {
                 push_engine_log(&mut logs, &line);
             }
@@ -782,7 +821,11 @@ pub struct StdEngineProcess {
     pid: u32,
     killed: AtomicBool,
     exited: AtomicBool,
+    /// Exit-Code, sobald `child.wait()` zurückkommt (im JS `status`).
+    exit_code: Mutex<Option<i32>>,
     logs: Mutex<Vec<String>>,
+    /// Rohe stderr-Ausgabe der letzten 4000 Zeichen (im JS der `tail`).
+    stderr: Mutex<String>,
 }
 
 impl EngineProcess for StdEngineProcess {
@@ -824,6 +867,17 @@ impl EngineProcess for StdEngineProcess {
             Ok(mut logs) => std::mem::take(&mut *logs),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn exit_status(&self) -> Option<i32> {
+        self.exit_code.lock().ok().and_then(|code| *code)
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|tail| tail.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1337,6 +1391,1177 @@ pub async fn stop_engine(
     state.engine = EngineState::default();
     cache.clear();
     true
+}
+
+/* --------------------------------- Jobs --------------------------------- */
+
+/// Gesamtfrist eines CLI-Jobs (`120 * 60 * 1000` im Original).
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(120 * 60);
+/// Takt der Prozess-Prüfung.
+pub const PROCESS_POLL: Duration = Duration::from_millis(50);
+/// Takt der Abbruch-Prüfung während einer laufenden Anfrage.
+pub const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// `await sleep(900)` zwischen zwei SD-Fortschrittsabfragen.
+pub const SD_PROGRESS_POLL: Duration = Duration::from_millis(900);
+/// Frist des `txt2img`-Aufrufs (`30 * 60 * 1000`).
+pub const SD_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Gesamtfrist des ComfyUI-Wartens (`30 * 60 * 1000`).
+pub const COMFY_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// `await sleep(1500)` zwischen zwei `/history`-Abfragen.
+pub const COMFY_HISTORY_POLL: Duration = Duration::from_millis(1_500);
+/// Frist einer `/history`-Abfrage (`timeoutMs: 5000`).
+pub const HISTORY_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// Frist von `/interrupt` und `/queue` (`timeoutMs: 3000`).
+pub const INTERRUPT_TIMEOUT: Duration = Duration::from_millis(3_000);
+/// Frist des `/prompt`-Aufrufs (`timeoutMs: 15000`).
+pub const PROMPT_TIMEOUT: Duration = Duration::from_millis(15_000);
+/// Frist eines `/view`-Downloads (`timeoutMs: 60000`).
+pub const VIEW_TIMEOUT: Duration = Duration::from_millis(60_000);
+
+/// Obergrenze des Zufalls-Seeds (`crypto.randomInt(1, 2147483646)`).
+pub const SEED_LIMIT: i64 = 2_147_483_646;
+
+/// Abbruchsignal eines Jobs — im JS `job.cancelRequested` plus `job.abort`.
+///
+/// Das Flag ist geteilt, damit `cancelJob` es setzen kann, während ein Runner
+/// darauf wartet (im Original ein Objekt an derselben Referenz).
+#[derive(Debug, Default)]
+pub struct JobCancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl JobCancel {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// `job.cancelRequested = true` plus `controller.abort()`.
+    pub fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Das rohe Flag — `image_download::download_model` erwartet `&AtomicBool`.
+    pub fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    /// Führt `future` aus und bricht mit [`EngineError::Aborted`] ab, sobald das
+    /// Signal gesetzt wird — im Original das Abbrechen des `fetch`.
+    ///
+    /// Geprüft wird im Takt von `poll`; das fallengelassene Future beendet die
+    /// laufende Anfrage (reqwest bricht beim Drop ab).
+    pub async fn abortable<F>(&self, poll: Duration, future: F) -> Result<F::Output, EngineError>
+    where
+        F: std::future::Future,
+    {
+        let mut future = std::pin::pin!(future);
+        loop {
+            tokio::select! {
+                output = &mut future => return Ok(output),
+                _ = tokio::time::sleep(poll) => {
+                    if self.is_cancelled() {
+                        return Err(EngineError::Aborted);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Clone for JobCancel {
+    fn clone(&self) -> Self {
+        Self {
+            flag: Arc::clone(&self.flag),
+        }
+    }
+}
+
+/// Zwei Signale sind gleich, wenn sie dasselbe Flag teilen (Objektidentität im
+/// Original).
+impl PartialEq for JobCancel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
+    }
+}
+
+impl Eq for JobCancel {}
+
+/// Ein Job während der Ausführung: der Eintrag aus `jobs` plus Abbruchsignal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRun {
+    pub cancel: JobCancel,
+    /// Der Job-Eintrag; die Runner schreiben Phase, Prozent und Dateien zurück.
+    pub entry: Value,
+}
+
+impl JobRun {
+    pub fn new(entry: Value, cancel: JobCancel) -> Self {
+        Self { cancel, entry }
+    }
+
+    /// Textfeld des Jobs (`''` wenn es fehlt).
+    pub fn text(&self, key: &str) -> String {
+        self.entry
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// `job.params` als Objekt (leer, wenn es fehlt).
+    pub fn params(&self) -> Map<String, Value> {
+        self.entry
+            .get("params")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Schreibt ein Feld in den Eintrag.
+    pub fn set(&mut self, key: &str, value: Value) {
+        if let Some(map) = self.entry.as_object_mut() {
+            map.insert(key.to_string(), value);
+        }
+    }
+
+    /// `job.cancelRequested` beziehungsweise das geteilte Signal.
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self
+                .entry
+                .get("cancelRequested")
+                .map(image_service::js_truthy)
+                .unwrap_or(false)
+    }
+
+    fn number_field(&self, key: &str) -> f64 {
+        self.entry.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+    }
+}
+
+/// Fristen und Takte der Job-Runner; Tests nehmen kurze Werte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobTimings {
+    /// Gesamtfrist eines CLI-Jobs (ncnn/tela).
+    pub job_timeout: Duration,
+    /// Takt der Prozess-Prüfung.
+    pub process_poll: Duration,
+    /// Takt der Abbruch-Prüfung.
+    pub cancel_poll: Duration,
+    /// Frist nach SIGTERM, bevor der Prozess hart beendet wird.
+    pub exit_grace: Duration,
+    /// Takt der SD-Fortschrittsabfrage.
+    pub sd_progress_poll: Duration,
+    /// Frist einer SD-Fortschrittsabfrage.
+    pub sd_progress_timeout: Duration,
+    /// Frist des `txt2img`-Aufrufs.
+    pub sd_timeout: Duration,
+    /// Gesamtfrist des ComfyUI-Wartens.
+    pub comfy_timeout: Duration,
+    /// Takt der `/history`-Abfrage.
+    pub comfy_history_poll: Duration,
+    /// Frist einer `/history`-Abfrage.
+    pub history_timeout: Duration,
+    /// Frist von `/interrupt` und `/queue`.
+    pub interrupt_timeout: Duration,
+    /// Frist des `/prompt`-Aufrufs.
+    pub prompt_timeout: Duration,
+    /// Frist eines `/view`-Downloads.
+    pub view_timeout: Duration,
+}
+
+impl Default for JobTimings {
+    fn default() -> Self {
+        Self {
+            job_timeout: JOB_TIMEOUT,
+            process_poll: PROCESS_POLL,
+            cancel_poll: CANCEL_POLL,
+            exit_grace: STOP_GRACE,
+            sd_progress_poll: SD_PROGRESS_POLL,
+            sd_progress_timeout: POLL_TIMEOUT,
+            sd_timeout: SD_JOB_TIMEOUT,
+            comfy_timeout: COMFY_JOB_TIMEOUT,
+            comfy_history_poll: COMFY_HISTORY_POLL,
+            history_timeout: HISTORY_TIMEOUT,
+            interrupt_timeout: INTERRUPT_TIMEOUT,
+            prompt_timeout: PROMPT_TIMEOUT,
+            view_timeout: VIEW_TIMEOUT,
+        }
+    }
+}
+
+/// Fehler eines Job-Runners. `code()` liefert den i18n-Schlüssel nur dort, wo
+/// das Original einen benutzt; Prozess- und Transportfehler tragen rohen Text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobError {
+    /// Kein Modell/keine Engine-URL (`img.error.notReady`).
+    NotReady,
+    /// Backend nicht installiert (`img.error.engineMissing`).
+    EngineMissing { id: String },
+    /// Abgebrochen (`img.error.aborted`).
+    Aborted,
+    /// Frist ohne Ergebnis (`img.error.timeout`).
+    Timeout,
+    /// Engine lieferte nichts (`img.error.emptyResponse`).
+    EmptyResponse,
+    /// ComfyUI meldet fehlende Nodes (`img.error.comfyNodes`).
+    ComfyNodes { detail: String },
+    /// ComfyUI lieferte keine Prompt-ID (`img.error.comfyNoPrompt`).
+    ComfyNoPrompt,
+    /// ComfyUI lieferte kein Bild (`img.error.comfyNoImage`).
+    ComfyNoImage,
+    /// Engine ohne Runner — im Original roher Text.
+    UnknownEngine { id: String },
+    /// Prozess endete mit Fehler; `detail` ist der stderr-Tail.
+    Process { detail: String },
+    /// Argumente ließen sich nicht bilden (roher Text).
+    Arguments { detail: String },
+    /// Speichern in der Galerie (roher Text).
+    Gallery { detail: String },
+    /// Transport-/Statusfehler der HTTP-Bausteine.
+    Http(EngineError),
+}
+
+impl JobError {
+    /// i18n-Schlüssel für die Oberfläche, `None` für rohe Texte.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            JobError::NotReady => Some("img.error.notReady"),
+            JobError::EngineMissing { .. } => Some("img.error.engineMissing"),
+            JobError::Aborted => Some("img.error.aborted"),
+            JobError::Timeout => Some("img.error.timeout"),
+            JobError::EmptyResponse => Some("img.error.emptyResponse"),
+            JobError::ComfyNodes { .. } => Some("img.error.comfyNodes"),
+            JobError::ComfyNoPrompt => Some("img.error.comfyNoPrompt"),
+            JobError::ComfyNoImage => Some("img.error.comfyNoImage"),
+            JobError::UnknownEngine { .. }
+            | JobError::Process { .. }
+            | JobError::Arguments { .. }
+            | JobError::Gallery { .. } => None,
+            JobError::Http(err) => err.code(),
+        }
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // `i18n.t('img.error.notReady')`
+            JobError::NotReady => f.write_str("Zuerst ein Modell laden."),
+            // `img.error.engineMissing` trägt keinen Platzhalter.
+            JobError::EngineMissing { .. } => {
+                f.write_str("Das Engine-Backend ist nicht installiert.")
+            }
+            JobError::Aborted => f.write_str("Abgebrochen."),
+            JobError::Timeout => f.write_str("Zeitüberschreitung."),
+            JobError::EmptyResponse => f.write_str("Leere Antwort von der Engine."),
+            JobError::ComfyNodes { detail } => {
+                write!(f, "ComfyUI meldet fehlende Nodes: {detail}")
+            }
+            // Im Original bleibt `{detail}` mangels Interpolation stehen.
+            JobError::ComfyNoPrompt => f.write_str("ComfyUI meldet einen Prompt-Fehler."),
+            JobError::ComfyNoImage => f.write_str("ComfyUI lieferte kein Bild."),
+            // `new Error('Unbekannte Engine: ' + job.engineId)`
+            JobError::UnknownEngine { id } => write!(f, "Unbekannte Engine: {id}"),
+            JobError::Process { detail } => f.write_str(detail),
+            JobError::Arguments { detail } => f.write_str(detail),
+            JobError::Gallery { detail } => f.write_str(detail),
+            JobError::Http(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<EngineError> for JobError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::Aborted => JobError::Aborted,
+            EngineError::Timeout { .. } => JobError::Timeout,
+            other => JobError::Http(other),
+        }
+    }
+}
+
+/// Was die Runner aus der Außenwelt brauchen.
+///
+/// Uhr, Zufall und das temporäre Verzeichnis sind injiziert — nur so bleiben
+/// die Runner ohne echte Prozesse und ohne Netz testbar.
+pub struct JobContext<'a> {
+    pub settings: &'a ImageSettings,
+    pub client: &'a reqwest::Client,
+    pub spawner: &'a dyn EngineSpawner,
+    /// `state.engine.url` (SD-Server beziehungsweise gestartetes ComfyUI).
+    pub engine_url: Option<&'a str>,
+    pub platform: &'a str,
+    /// Geerbte Umgebung des App-Prozesses (`{...process.env}`).
+    pub env: &'a [(String, String)],
+    /// `Date.now()` in Millisekunden.
+    pub clock: &'a dyn Fn() -> f64,
+    /// `crypto.randomInt(min, max)`.
+    pub random: &'a dyn Fn(i64, i64) -> i64,
+    /// `os.tmpdir()`.
+    pub temp_dir: &'a Path,
+    pub timings: JobTimings,
+}
+
+/// Zahlen wie `JSON.stringify`: ganze Werte ohne `.0`.
+fn job_number(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.007e15 {
+        Value::from(value as i64)
+    } else {
+        Value::from(value)
+    }
+}
+
+fn params_number(params: &Map<String, Value>, key: &str, fallback: f64) -> f64 {
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+}
+
+fn params_text(params: &Map<String, Value>, key: &str, fallback: &str) -> String {
+    match params.get(key) {
+        Some(Value::String(text)) => text.clone(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// `job.params` in der Form, die `image_logic` erwartet (SD und ComfyUI).
+///
+/// Abweichung zum Original: das JS reicht das rohe Objekt weiter, hier werden
+/// fehlende Felder mit den Vorgaben der jeweiligen Engine gefüllt. Die Jobs
+/// entstehen aus [`crate::image_service_orchestration::generate`], das alle
+/// Felder setzt — die Vorgaben greifen nur bei von Hand gebauten Jobs.
+pub fn image_params_from_job(params: &Map<String, Value>) -> image_logic::ImageParams {
+    image_logic::ImageParams {
+        steps: params_number(params, "steps", 20.0),
+        cfg: params_number(params, "cfg", 7.0),
+        sampler: params_text(params, "sampler", ""),
+        scheduler: params_text(params, "scheduler", ""),
+        width: params_number(params, "width", 1024.0),
+        height: params_number(params, "height", 1024.0),
+        seed: params.get("seed").and_then(Value::as_i64).unwrap_or(-1),
+        batch: params_number(params, "batch", 1.0),
+        negative: params_text(params, "negative", ""),
+        frames: params.get("frames").and_then(Value::as_f64),
+        audio: params
+            .get("audio")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// Parameter der CLI-Engines (ncnn, tela) aus dem Job-Eintrag.
+pub fn gen_params_from_job(
+    params: &Map<String, Value>,
+    prompt: &str,
+    seed: i64,
+) -> image_logic::GenParams {
+    let number_or_text = |key: &str| -> Option<f64> {
+        match params.get(key) {
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    };
+    image_logic::GenParams {
+        prompt: prompt.to_string(),
+        width: params_number(params, "width", 1024.0),
+        height: params_number(params, "height", 1024.0),
+        steps: params_number(params, "steps", 20.0),
+        seed,
+        cfg: params_number(params, "cfg", 1.0),
+        negative: params_text(params, "negative", ""),
+        frames: params.get("frames").and_then(Value::as_f64),
+        audio: params
+            .get("audio")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        ram_budget: number_or_text("ramBudget"),
+        vram_budget: number_or_text("vramBudget"),
+        rough_mode: params
+            .get("roughMode")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        gpu_id: number_or_text("gpuId"),
+    }
+}
+
+/// `base64`-Daten aus einer Engine-Antwort; `data:`-Präfixe und fehlende
+/// Auffüllzeichen sind erlaubt (wie `Buffer.from(raw, 'base64')`).
+fn decode_base64(value: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let mut raw = value.trim().to_string();
+    if let Some(index) = raw.find(";base64,") {
+        raw = raw[index + ";base64,".len()..].to_string();
+    }
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let padded = match cleaned.len() % 4 {
+        0 => cleaned.clone(),
+        rest => format!("{cleaned}{}", "=".repeat(4 - rest)),
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(padded.trim_end_matches('='))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(padded.as_bytes()))
+        .unwrap_or_default()
+}
+
+/// `encodeURIComponent` für Query-Werte.
+fn encode_uri_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `String(x).slice(-n)` auf Zeichenketten.
+fn tail_chars(value: &str, count: usize) -> String {
+    let count = count.min(value.len());
+    let start = value.len() - count;
+    let start = (start..value.len())
+        .find(|index| value.is_char_boundary(*index))
+        .unwrap_or(value.len());
+    value[start..].to_string()
+}
+
+/// Kürzt `info`, wenn es als String kommt (`JSON.parse` im Original).
+fn parse_info(value: Option<&Value>) -> Option<Value> {
+    match value {
+        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+        Some(Value::Object(_)) => value.cloned(),
+        _ => None,
+    }
+}
+
+/// Hängt ein gespeichertes Medium an `job.files`.
+fn push_file(run: &mut JobRun, saved: &image_download::SavedMedia) {
+    let value = serde_json::to_value(saved).unwrap_or(Value::Null);
+    if let Some(Value::Array(files)) = run.entry.get_mut("files") {
+        files.push(value);
+    }
+}
+
+/// Kopfteil der Sidecar-Metadaten, den alle Engines teilen.
+fn base_meta(run: &JobRun, engine_id: &str) -> Map<String, Value> {
+    let mut meta = Map::new();
+    meta.insert("engineId".into(), json!(engine_id));
+    meta.insert(
+        "modelId".into(),
+        run.entry.get("modelId").cloned().unwrap_or(Value::Null),
+    );
+    meta.insert(
+        "modelName".into(),
+        run.entry.get("modelName").cloned().unwrap_or(Value::Null),
+    );
+    meta.insert(
+        "prompt".into(),
+        run.entry.get("prompt").cloned().unwrap_or(Value::Null),
+    );
+    meta.insert("params".into(), Value::Object(run.params()));
+    meta
+}
+
+fn elapsed_meta(run: &JobRun, clock: &dyn Fn() -> f64) -> Value {
+    job_number(clock() - run.number_field("startedAt"))
+}
+
+/// Fortschritt aus `GET /sdapi/v1/progress` übernehmen.
+fn apply_sd_progress(run: &mut JobRun, progress: &Value) {
+    if let Some(value) = progress.get("progress").and_then(Value::as_f64) {
+        let percent = (value * 100.0).round().clamp(0.0, 100.0);
+        if percent > run.number_field("percent") {
+            run.set("percent", job_number(percent));
+        }
+    }
+    let state = progress.get("state");
+    let steps = state
+        .and_then(|value| value.get("sampling_steps"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if steps > 0.0 {
+        run.set("phase", json!("sampling"));
+        let step = state
+            .and_then(|value| value.get("sampling_step"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        run.set("step", job_number(step));
+        run.set("total", job_number(steps));
+    } else if run.number_field("percent") <= 3.0 {
+        run.set("phase", json!("loading"));
+    }
+}
+
+/// Ergebnis des Wartens auf einen Job-Prozess.
+enum WaitOutcome {
+    Exited(Option<i32>),
+    Aborted,
+    Timeout,
+}
+
+/// Wartet auf das Ende eines Job-Prozesses, auf Abbruch und auf die Frist.
+///
+/// Im Original löst `cancelJob` ein SIGTERM aus und der `exit`-Handler
+/// entscheidet über `cancelRequested`; bleibt der Prozess trotz SIGTERM
+/// stehen, setzt der Port nach `exit_grace` ein SIGKILL (Abweichung: das JS
+/// wartet dort unbegrenzt).
+async fn wait_process(
+    process: &Arc<dyn EngineProcess>,
+    timings: &JobTimings,
+    cancel: &JobCancel,
+) -> WaitOutcome {
+    let started = Instant::now();
+    let mut term_sent: Option<Instant> = None;
+    loop {
+        if process.is_exited() {
+            return WaitOutcome::Exited(process.exit_status());
+        }
+        if cancel.is_cancelled() {
+            match term_sent {
+                None => {
+                    process.kill(false);
+                    term_sent = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() >= timings.exit_grace => {
+                    process.kill(true);
+                    return WaitOutcome::Aborted;
+                }
+                Some(_) => {}
+            }
+        }
+        if started.elapsed() >= timings.job_timeout {
+            process.kill(true);
+            return WaitOutcome::Timeout;
+        }
+        tokio::time::sleep(timings.process_poll).await;
+    }
+}
+
+/// Führt den Prozess eines CLI-Jobs aus und übersetzt sein Ende in ein
+/// Ergebnis (`resolve(0)`/`reject(...)` im Original).
+async fn run_job_process(
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    program: &str,
+    args: Vec<String>,
+    label: &str,
+) -> Result<(), JobError> {
+    let binary = PathBuf::from(program);
+    let request = SpawnRequest {
+        program: program.to_string(),
+        args,
+        cwd: binary.parent().map(Path::to_path_buf),
+        env: engine_env(ctx.platform, &binary, ctx.env),
+    };
+    let process = ctx
+        .spawner
+        .spawn(&request)
+        .map_err(|detail| JobError::Process { detail })?;
+
+    let outcome = wait_process(&process, &ctx.timings, &run.cancel).await;
+    match outcome {
+        WaitOutcome::Aborted => Err(JobError::Aborted),
+        WaitOutcome::Timeout => Err(JobError::Timeout),
+        WaitOutcome::Exited(Some(0)) => Ok(()),
+        WaitOutcome::Exited(code) => {
+            if run.cancel_requested() {
+                return Err(JobError::Aborted);
+            }
+            let tail = process.stderr_tail();
+            let detail = if tail.trim().is_empty() {
+                let code = code
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                format!("{label} beendet mit Code {code}")
+            } else {
+                tail
+            };
+            Err(JobError::Process {
+                detail: tail_chars(&detail, TAIL_ERROR_CHARS),
+            })
+        }
+    }
+}
+
+/// `runJob(job)`: Runner wählen, Zustandsübergänge schreiben, Fehler einsammeln.
+///
+/// `on_change` bekommt den Service-Zustand und den aktuellen Job nach jedem
+/// Schritt — so schreibt die Laufzeit den Fortschritt zurück (im JS lesen
+/// Renderer und `status()` dasselbe Objekt).
+pub async fn run_job(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    on_change: &mut dyn FnMut(&mut ImageServiceState, &Value),
+) {
+    let engine_id = run.text("engineId");
+    let result = match GenerateTarget::from_engine_id(&engine_id) {
+        Some(GenerateTarget::Sd) => run_sd_job(state, run, ctx, on_change).await,
+        Some(GenerateTarget::Ncnn) => run_ncnn_job(state, run, ctx, on_change).await,
+        Some(GenerateTarget::Tela) => run_tela_job(state, run, ctx, on_change).await,
+        Some(GenerateTarget::Comfy) => run_comfy_job(state, run, ctx, on_change).await,
+        None => Err(JobError::UnknownEngine { id: engine_id }),
+    };
+    match result {
+        Ok(()) => {
+            if run.cancel_requested() {
+                run.set("state", json!("cancelled"));
+                run.set("error", json!(JobError::Aborted.to_string()));
+            } else {
+                run.set("state", json!("done"));
+                run.set("phase", json!("done"));
+                run.set("percent", json!(100));
+            }
+        }
+        Err(error) => {
+            if run.cancel_requested() {
+                run.set("state", json!("cancelled"));
+                run.set("error", json!(JobError::Aborted.to_string()));
+            } else {
+                run.set("state", json!("error"));
+                run.set("error", json!(error.to_string()));
+            }
+        }
+    }
+    run.set("finishedAt", job_number((ctx.clock)()));
+    run.set("child", Value::Null);
+    run.set("abort", Value::Null);
+    on_change(state, &run.entry);
+}
+
+/// [`run_job`] mit Rückgabe in die Job-Historie.
+pub async fn run_job_into_state(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+) {
+    run_job(state, run, ctx, &mut |state, entry| {
+        state.update_job(entry.clone())
+    })
+    .await;
+}
+
+/// `runSdJob(job)`: `txt2img` gegen den laufenden stable-diffusion.cpp-Server,
+/// Fortschritt parallel aus `/sdapi/v1/progress`.
+pub async fn run_sd_job(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    on_change: &mut dyn FnMut(&mut ImageServiceState, &Value),
+) -> Result<(), JobError> {
+    let Some(base) = ctx
+        .engine_url
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(JobError::NotReady);
+    };
+    let model_id = run.text("modelId");
+    let prompt = run.text("prompt");
+    let params_map = run.params();
+    let params = image_params_from_job(&params_map);
+    let body = image_logic::sd_api_body(&model_id, &params, &prompt);
+    run.set("seed", body.get("seed").cloned().unwrap_or(Value::Null));
+    run.set("phase", json!("loading"));
+    on_change(state, &run.entry);
+
+    let options = RequestOptions {
+        method: Some("POST".to_string()),
+        body: Some(body),
+        timeout: Some(ctx.timings.sd_timeout),
+        ..RequestOptions::default()
+    };
+    let link = format!("{base}/sdapi/v1/txt2img");
+    let request = http_json(ctx.client, &link, &options);
+    let progress_options = RequestOptions {
+        timeout: Some(ctx.timings.sd_progress_timeout),
+        ..RequestOptions::default()
+    };
+    let progress_link = format!("{base}/sdapi/v1/progress?skip_current_image=true");
+
+    let mut request = std::pin::pin!(request);
+    let answer = loop {
+        tokio::select! {
+            answer = &mut request => break answer?,
+            _ = tokio::time::sleep(ctx.timings.sd_progress_poll) => {
+                if run.cancel_requested() {
+                    return Err(JobError::Aborted);
+                }
+                if let Ok(progress) = http_json(ctx.client, &progress_link, &progress_options).await {
+                    apply_sd_progress(run, &progress);
+                    on_change(state, &run.entry);
+                }
+            }
+        }
+    };
+    if run.cancel_requested() {
+        return Err(JobError::Aborted);
+    }
+
+    let images = match answer.get("images") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(value) if !value.is_null() => vec![value.clone()],
+        _ => Vec::new(),
+    };
+    if images.is_empty() {
+        return Err(JobError::EmptyResponse);
+    }
+    let info = parse_info(answer.get("info"));
+    let all_seeds = info
+        .as_ref()
+        .and_then(|value| value.get("all_seeds"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    run.set("phase", json!("saving"));
+    run.set("percent", json!(99));
+    run.set("count", json!(images.len()));
+    let job_seed = run.entry.get("seed").and_then(Value::as_i64).unwrap_or(-1);
+    let images_dir = ctx.settings.paths.images_dir.clone();
+    for (index, image) in images.iter().enumerate() {
+        run.set("index", json!(index + 1));
+        let bytes = decode_base64(image.as_str().unwrap_or(""));
+        if bytes.is_empty() {
+            continue;
+        }
+        let seed = all_seeds
+            .get(index)
+            .and_then(Value::as_f64)
+            .map(job_number)
+            .unwrap_or_else(|| {
+                if job_seed >= 0 {
+                    Value::from(job_seed + index as i64)
+                } else {
+                    Value::from(job_seed)
+                }
+            });
+        let mut meta = base_meta(run, SD_ENGINE);
+        meta.insert(
+            "negative".into(),
+            json!(params_text(&params_map, "negative", "")),
+        );
+        meta.insert("seed".into(), seed);
+        meta.insert("steps".into(), job_number(params.steps));
+        meta.insert("cfg".into(), job_number(params.cfg));
+        meta.insert("sampler".into(), json!(params.sampler));
+        meta.insert("scheduler".into(), json!(params.scheduler));
+        meta.insert("width".into(), job_number(params.width));
+        meta.insert("height".into(), job_number(params.height));
+        meta.insert("elapsedMs".into(), elapsed_meta(run, ctx.clock));
+
+        let saved = image_download::save_image(&images_dir, &bytes, &meta).map_err(|error| {
+            JobError::Gallery {
+                detail: error.to_string(),
+            }
+        })?;
+        push_file(run, &saved);
+        refresh_gallery_version(state, ctx.settings);
+        on_change(state, &run.entry);
+    }
+    run.set("percent", json!(100));
+    Ok(())
+}
+
+/// `runNcnnJob(job)`: ein Prozess pro Bild, Ergebnisdatei aus dem Temp-Ordner.
+pub async fn run_ncnn_job(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    on_change: &mut dyn FnMut(&mut ImageServiceState, &Value),
+) -> Result<(), JobError> {
+    let installed = image_download::list_installed_engines(&ctx.settings.paths.backends_dir);
+    let manifest = installed
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(NCNN_ENGINE))
+        .ok_or_else(|| JobError::EngineMissing {
+            id: NCNN_ENGINE.to_string(),
+        })?;
+    let server_path = manifest
+        .get("serverPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let model_id = run.text("modelId");
+    let model_dir = ctx
+        .settings
+        .paths
+        .models_dir
+        .join(&model_id)
+        .join("h3image");
+    let params_map = run.params();
+    let count = params_number(&params_map, "batch", 1.0).max(1.0) as usize;
+    run.set("count", json!(count));
+    let job_id = run.text("id");
+
+    for index in 0..count {
+        if run.cancel_requested() {
+            return Err(JobError::Aborted);
+        }
+        run.set("phase", json!("ncnn"));
+        run.set("index", json!(index + 1));
+        run.set(
+            "percent",
+            job_number(((index as f64 / count as f64) * 100.0).round()),
+        );
+        on_change(state, &run.entry);
+
+        let seed = match params_map.get("seed").and_then(Value::as_i64) {
+            Some(value) if value >= 0 => value + index as i64,
+            _ => (ctx.random)(1, SEED_LIMIT),
+        };
+        let out = ctx.temp_dir.join(format!("mh-{job_id}-{index}.png"));
+        let gen_params = gen_params_from_job(&params_map, &run.text("prompt"), seed);
+        let args =
+            image_logic::ncnn_args(&model_id, &model_dir, &gen_params, &out).map_err(|error| {
+                JobError::Arguments {
+                    detail: error.to_string(),
+                }
+            })?;
+        run_job_process(run, ctx, &server_path, args, "ncnn").await?;
+        if run.cancel_requested() {
+            return Err(JobError::Aborted);
+        }
+
+        let bytes = std::fs::read(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        if bytes.is_empty() {
+            return Err(JobError::EmptyResponse);
+        }
+        let mut meta = base_meta(run, NCNN_ENGINE);
+        meta.insert("negative".into(), json!(""));
+        meta.insert("seed".into(), Value::from(seed));
+        meta.insert(
+            "steps".into(),
+            job_number(params_number(&params_map, "steps", 20.0)),
+        );
+        meta.insert("cfg".into(), json!(1));
+        meta.insert("sampler".into(), json!("pdd"));
+        meta.insert("scheduler".into(), json!("default"));
+        meta.insert(
+            "width".into(),
+            job_number(params_number(&params_map, "width", 1024.0)),
+        );
+        meta.insert(
+            "height".into(),
+            job_number(params_number(&params_map, "height", 1024.0)),
+        );
+        meta.insert("elapsedMs".into(), elapsed_meta(run, ctx.clock));
+
+        let saved = image_download::save_image(&ctx.settings.paths.images_dir, &bytes, &meta)
+            .map_err(|error| JobError::Gallery {
+                detail: error.to_string(),
+            })?;
+        push_file(run, &saved);
+        refresh_gallery_version(state, ctx.settings);
+        run.set(
+            "percent",
+            job_number((((index + 1) as f64 / count as f64) * 100.0).round()),
+        );
+        on_change(state, &run.entry);
+    }
+    Ok(())
+}
+
+/// `runTelaJob(job)`: ein Videolauf, Ergebnis `.mp4` aus dem Temp-Ordner.
+pub async fn run_tela_job(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    on_change: &mut dyn FnMut(&mut ImageServiceState, &Value),
+) -> Result<(), JobError> {
+    let installed = image_download::list_installed_engines(&ctx.settings.paths.backends_dir);
+    let manifest = installed
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(TELA_ENGINE))
+        .ok_or_else(|| JobError::EngineMissing {
+            id: TELA_ENGINE.to_string(),
+        })?;
+    let server_path = manifest
+        .get("serverPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let model_id = run.text("modelId");
+    let model_dir = ctx.settings.paths.models_dir.join(&model_id);
+    let params_map = run.params();
+    run.set("count", json!(1));
+    if run.cancel_requested() {
+        return Err(JobError::Aborted);
+    }
+    run.set("phase", json!("tela"));
+    run.set("percent", json!(2));
+    on_change(state, &run.entry);
+
+    let seed = params_map.get("seed").and_then(Value::as_i64).unwrap_or(-1);
+    let out = ctx.temp_dir.join(format!("mh-{}.mp4", run.text("id")));
+    let gen_params = gen_params_from_job(&params_map, &run.text("prompt"), seed);
+    let args =
+        image_logic::tela_args(&model_id, &model_dir, &gen_params, &out).map_err(|error| {
+            JobError::Arguments {
+                detail: error.to_string(),
+            }
+        })?;
+    run_job_process(run, ctx, &server_path, args, "tela").await?;
+    if run.cancel_requested() {
+        return Err(JobError::Aborted);
+    }
+
+    let bytes = std::fs::read(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    if bytes.is_empty() {
+        return Err(JobError::EmptyResponse);
+    }
+    let mut meta = base_meta(run, TELA_ENGINE);
+    meta.insert("negative".into(), json!(""));
+    meta.insert("seed".into(), Value::from(seed));
+    meta.insert(
+        "steps".into(),
+        job_number(params_number(&params_map, "steps", 20.0)),
+    );
+    meta.insert(
+        "cfg".into(),
+        job_number(params_number(&params_map, "cfg", 1.0)),
+    );
+    meta.insert("sampler".into(), json!("euler"));
+    meta.insert("scheduler".into(), json!("discrete"));
+    meta.insert(
+        "width".into(),
+        job_number(params_number(&params_map, "width", 1024.0)),
+    );
+    meta.insert(
+        "height".into(),
+        job_number(params_number(&params_map, "height", 1024.0)),
+    );
+    meta.insert(
+        "frames".into(),
+        job_number(
+            params_map
+                .get("frames")
+                .and_then(Value::as_f64)
+                .unwrap_or(73.0),
+        ),
+    );
+    meta.insert(
+        "audio".into(),
+        json!(params_map
+            .get("audio")
+            .and_then(Value::as_str)
+            .unwrap_or("generate")),
+    );
+    meta.insert("kind".into(), json!("video"));
+    meta.insert("elapsedMs".into(), elapsed_meta(run, ctx.clock));
+
+    let saved =
+        image_download::save_media(&ctx.settings.paths.images_dir, &bytes, Some(".mp4"), &meta)
+            .map_err(|error| JobError::Gallery {
+                detail: error.to_string(),
+            })?;
+    push_file(run, &saved);
+    refresh_gallery_version(state, ctx.settings);
+    run.set("percent", json!(100));
+    on_change(state, &run.entry);
+    Ok(())
+}
+
+/// `runComfyJob(job)`: Prompt abgeben, auf `/history` warten, Bilder über
+/// `/view` holen.
+pub async fn run_comfy_job(
+    state: &mut ImageServiceState,
+    run: &mut JobRun,
+    ctx: &JobContext<'_>,
+    on_change: &mut dyn FnMut(&mut ImageServiceState, &Value),
+) -> Result<(), JobError> {
+    let base = ctx
+        .engine_url
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.settings.comfy.url.clone());
+    if base.is_empty() {
+        return Err(JobError::NotReady);
+    }
+    let model_id = run.text("modelId");
+    let checkpoint = model_id
+        .strip_prefix(CKPT_PREFIX)
+        .unwrap_or(&model_id)
+        .to_string();
+    let params_map = run.params();
+    let params = image_params_from_job(&params_map);
+    let prompt = run.text("prompt");
+    let graph = image_logic::comfy_graph(&checkpoint, &params, &prompt, params.seed);
+
+    run.set("phase", json!("comfy"));
+    run.set("percent", json!(5));
+    on_change(state, &run.entry);
+
+    let prompt_link = format!("{base}/prompt");
+    let prompt_options = RequestOptions {
+        method: Some("POST".to_string()),
+        body: Some(json!({ "prompt": graph, "client_id": run.text("id") })),
+        timeout: Some(ctx.timings.prompt_timeout),
+        ..RequestOptions::default()
+    };
+    let submit = http_json(ctx.client, &prompt_link, &prompt_options);
+    let submitted = run
+        .cancel
+        .abortable(ctx.timings.cancel_poll, submit)
+        .await??;
+
+    if let Some(errors) = submitted
+        .get("node_errors")
+        .and_then(Value::as_object)
+        .filter(|errors| !errors.is_empty())
+    {
+        let detail = serde_json::to_string(&Value::Object(errors.clone())).unwrap_or_default();
+        return Err(JobError::ComfyNodes {
+            detail: tail_chars(&detail, 300),
+        });
+    }
+    let prompt_id = submitted
+        .get("prompt_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or(JobError::ComfyNoPrompt)?;
+    run.set("percent", json!(15));
+    on_change(state, &run.entry);
+
+    let started = (ctx.clock)();
+    let timeout_ms = ctx.timings.comfy_timeout.as_millis() as f64;
+    let mut entry: Option<Value> = None;
+    while (ctx.clock)() - started < timeout_ms {
+        if run.cancel_requested() {
+            // `POST /interrupt` + `POST /queue {clear: true}`, Fehler egal.
+            let _ = http_json(
+                ctx.client,
+                &format!("{base}/interrupt"),
+                &RequestOptions {
+                    method: Some("POST".to_string()),
+                    timeout: Some(ctx.timings.interrupt_timeout),
+                    ..RequestOptions::default()
+                },
+            )
+            .await;
+            let _ = http_json(
+                ctx.client,
+                &format!("{base}/queue"),
+                &RequestOptions {
+                    method: Some("POST".to_string()),
+                    body: Some(json!({ "clear": true })),
+                    timeout: Some(ctx.timings.interrupt_timeout),
+                    ..RequestOptions::default()
+                },
+            )
+            .await;
+            return Err(JobError::Aborted);
+        }
+        let history = http_json(
+            ctx.client,
+            &format!("{base}/history/{}", encode_uri_component(&prompt_id)),
+            &RequestOptions {
+                timeout: Some(ctx.timings.history_timeout),
+                ..RequestOptions::default()
+            },
+        )
+        .await;
+        if let Ok(history) = history {
+            if let Some(found) = history.get(&prompt_id) {
+                entry = Some(found.clone());
+            }
+        }
+        if entry.is_some() {
+            break;
+        }
+        let percent = (15.0 + ((ctx.clock)() - started) / 3000.0).min(90.0);
+        run.set("percent", job_number(percent.round()));
+        on_change(state, &run.entry);
+        tokio::time::sleep(ctx.timings.comfy_history_poll).await;
+    }
+    let Some(entry) = entry else {
+        return Err(JobError::Timeout);
+    };
+
+    let images = image_service::collect_comfy_images(&entry);
+    if images.is_empty() {
+        return Err(JobError::ComfyNoImage);
+    }
+    run.set("phase", json!("saving"));
+    run.set("count", json!(images.len()));
+    for (index, image) in images.iter().enumerate() {
+        if run.cancel_requested() {
+            return Err(JobError::Aborted);
+        }
+        run.set("index", json!(index + 1));
+        let filename = image.get("filename").and_then(Value::as_str).unwrap_or("");
+        let subfolder = image.get("subfolder").and_then(Value::as_str).unwrap_or("");
+        let kind = image.get("type").and_then(Value::as_str).unwrap_or("");
+        let link = format!(
+            "{base}/view?filename={}&subfolder={}&type={}",
+            encode_uri_component(filename),
+            encode_uri_component(subfolder),
+            encode_uri_component(kind)
+        );
+        let buffer = http_buffer(
+            ctx.client,
+            &link,
+            &RequestOptions {
+                timeout: Some(ctx.timings.view_timeout),
+                ..RequestOptions::default()
+            },
+        )
+        .await?;
+        if buffer.bytes.is_empty() {
+            continue;
+        }
+        let mut meta = base_meta(run, COMFY_ENGINE);
+        meta.insert(
+            "negative".into(),
+            json!(params_text(&params_map, "negative", "")),
+        );
+        meta.insert("seed".into(), job_number(params.seed as f64));
+        meta.insert("steps".into(), job_number(params.steps));
+        meta.insert("cfg".into(), job_number(params.cfg));
+        meta.insert("sampler".into(), json!(params.sampler));
+        meta.insert("scheduler".into(), json!(params.scheduler));
+        meta.insert("width".into(), job_number(params.width));
+        meta.insert("height".into(), job_number(params.height));
+        meta.insert("elapsedMs".into(), elapsed_meta(run, ctx.clock));
+
+        let saved =
+            image_download::save_image(&ctx.settings.paths.images_dir, &buffer.bytes, &meta)
+                .map_err(|error| JobError::Gallery {
+                    detail: error.to_string(),
+                })?;
+        push_file(run, &saved);
+        refresh_gallery_version(state, ctx.settings);
+        run.set(
+            "percent",
+            job_number((((index + 1) as f64 / images.len() as f64) * 100.0).round()),
+        );
+        on_change(state, &run.entry);
+    }
+    run.set("percent", json!(100));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2558,5 +3783,873 @@ mod tests {
         .await;
         assert_eq!(process.orders(), vec![false, true]);
         assert!(process.is_exited());
+    }
+
+    /* --------------------------- Job-Runner --------------------------- */
+
+    /// Prozess-Doppel für Jobs: Exit-Code, stderr-Tail und Kill-Reihenfolge.
+    struct JobFakeProcess {
+        id: u64,
+        exited: AtomicBool,
+        exit_code: Mutex<Option<i32>>,
+        stderr: Mutex<String>,
+        orders: Mutex<Vec<bool>>,
+    }
+
+    impl JobFakeProcess {
+        fn orders(&self) -> Vec<bool> {
+            self.orders.lock().unwrap().clone()
+        }
+    }
+
+    impl EngineProcess for JobFakeProcess {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn killed(&self) -> bool {
+            !self.orders.lock().unwrap().is_empty()
+        }
+
+        fn is_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        fn kill(&self, force: bool) {
+            self.orders.lock().unwrap().push(force);
+            if force {
+                self.exited.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn drain_logs(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn exit_status(&self) -> Option<i32> {
+            *self.exit_code.lock().unwrap()
+        }
+
+        fn stderr_tail(&self) -> String {
+            self.stderr.lock().unwrap().clone()
+        }
+    }
+
+    /// Spawner-Doppel: schreibt wahlweise die Ergebnisdatei und beendet sofort.
+    struct JobFakeSpawner {
+        requests: Mutex<Vec<SpawnRequest>>,
+        processes: Mutex<Vec<Arc<JobFakeProcess>>>,
+        next_id: AtomicU64,
+        output: Option<Vec<u8>>,
+        code: i32,
+        stderr: String,
+        immediate: bool,
+        cancel_on_spawn: Option<JobCancel>,
+    }
+
+    impl JobFakeSpawner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                processes: Mutex::new(Vec::new()),
+                next_id: AtomicU64::new(1),
+                output: None,
+                code: 0,
+                stderr: String::new(),
+                immediate: true,
+                cancel_on_spawn: None,
+            })
+        }
+
+        /// Schreibt `payload` an den `-o`-Pfad und beendet mit `code`.
+        fn writing(payload: &[u8], code: i32) -> Arc<Self> {
+            Arc::new(Self {
+                output: Some(payload.to_vec()),
+                code,
+                ..Self::empty()
+            })
+        }
+
+        fn empty() -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                processes: Mutex::new(Vec::new()),
+                next_id: AtomicU64::new(1),
+                output: None,
+                code: 0,
+                stderr: String::new(),
+                immediate: true,
+                cancel_on_spawn: None,
+            }
+        }
+
+        fn requests(&self) -> Vec<SpawnRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn last_process(&self) -> Option<Arc<JobFakeProcess>> {
+            self.processes.lock().unwrap().last().cloned()
+        }
+    }
+
+    /// Wert hinter `flag` in einer Argumentliste.
+    fn arg_value(args: &[String], flag: &str) -> Option<String> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1).cloned())
+    }
+
+    impl EngineSpawner for JobFakeSpawner {
+        fn spawn(&self, request: &SpawnRequest) -> Result<Arc<dyn EngineProcess>, String> {
+            self.requests.lock().unwrap().push(request.clone());
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let process = Arc::new(JobFakeProcess {
+                id,
+                exited: AtomicBool::new(false),
+                exit_code: Mutex::new(None),
+                stderr: Mutex::new(self.stderr.clone()),
+                orders: Mutex::new(Vec::new()),
+            });
+            if self.immediate {
+                if let (Some(payload), Some(out)) = (&self.output, arg_value(&request.args, "-o")) {
+                    let _ = std::fs::write(out, payload);
+                }
+                *process.exit_code.lock().unwrap() = Some(self.code);
+                process.exited.store(true, Ordering::SeqCst);
+            }
+            if let Some(cancel) = &self.cancel_on_spawn {
+                cancel.request();
+            }
+            self.processes.lock().unwrap().push(Arc::clone(&process));
+            Ok(process)
+        }
+
+        fn process(&self, id: u64) -> Option<Arc<dyn EngineProcess>> {
+            self.processes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|process| process.id() == id)
+                .cloned()
+                .map(|process| process as Arc<dyn EngineProcess>)
+        }
+    }
+
+    /// Schnelle Fristen für Job-Tests.
+    fn fast_job_timings() -> JobTimings {
+        JobTimings {
+            job_timeout: Duration::from_millis(2_000),
+            process_poll: Duration::from_millis(5),
+            cancel_poll: Duration::from_millis(5),
+            exit_grace: Duration::from_millis(20),
+            sd_progress_poll: Duration::from_millis(5),
+            sd_progress_timeout: Duration::from_millis(200),
+            sd_timeout: Duration::from_secs(5),
+            comfy_timeout: Duration::from_millis(400),
+            comfy_history_poll: Duration::from_millis(5),
+            history_timeout: Duration::from_millis(200),
+            interrupt_timeout: Duration::from_millis(200),
+            prompt_timeout: Duration::from_millis(500),
+            view_timeout: Duration::from_millis(500),
+        }
+    }
+
+    fn image_job(engine_id: &str, model_id: &str, params: Value) -> Value {
+        json!({
+            "id": "img-1-ab",
+            "state": "running",
+            "phase": "queued",
+            "percent": 0,
+            "engineId": engine_id,
+            "modelId": model_id,
+            "modelName": "Test",
+            "prompt": "katze",
+            "params": params,
+            "files": [],
+            "error": Value::Null,
+            "cancelRequested": false,
+            "startedAt": 1000,
+            "finishedAt": Value::Null,
+        })
+    }
+
+    fn sd_params() -> Value {
+        json!({
+            "steps": 2, "cfg": 1, "sampler": "euler_a", "scheduler": "discrete",
+            "width": 768, "height": 768, "seed": 42, "batch": 1, "negative": "blurry",
+        })
+    }
+
+    /// Legt ein installiertes Engine-Manifest samt Binary an.
+    fn install_manifest(settings: &ImageSettings, engine_id: &str) -> PathBuf {
+        let dir = settings.paths.backends_dir.join(engine_id);
+        std::fs::create_dir_all(&dir).expect("Backend-Ordner");
+        let binary = dir.join(format!("{engine_id}-binary"));
+        std::fs::write(&binary, b"bin").expect("Binary");
+        std::fs::write(
+            dir.join("modelharbor-image-engine.json"),
+            json!({
+                "id": engine_id,
+                "label": engine_id,
+                "release": "v1",
+                "serverPath": binary.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("Manifest");
+        binary
+    }
+
+    /// Zählt die Anfragen mit einer bestimmten Methode und Pfad.
+    fn count_requests(requests: &[String], needle: &str) -> usize {
+        requests
+            .iter()
+            .filter(|request| request.starts_with(needle))
+            .count()
+    }
+
+    /// Ende des Kopfblocks (`\r\n\r\n`).
+    fn header_end(request: &str) -> usize {
+        request
+            .find("\r\n\r\n")
+            .map(|index| index + 4)
+            .unwrap_or(request.len())
+    }
+
+    /// JSON-Körper einer Anfrage.
+    fn request_json(request: &str) -> Value {
+        let start = header_end(request);
+        serde_json::from_str(request[start..].trim()).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn apply_sd_progress_setzt_prozent_und_sampling() {
+        let mut run = JobRun::new(
+            image_job("sd-cpp", "sdxl-turbo", sd_params()),
+            JobCancel::new(),
+        );
+        apply_sd_progress(
+            &mut run,
+            &json!({"progress": 0.42, "state": {"sampling_steps": 4, "sampling_step": 2}}),
+        );
+        assert_eq!(run.entry["percent"], json!(42));
+        assert_eq!(run.entry["phase"], json!("sampling"));
+        assert_eq!(run.entry["step"], json!(2));
+        assert_eq!(run.entry["total"], json!(4));
+
+        // Rückschritt wird nicht übernommen, ohne Schritte bleibt der Prozentwert.
+        apply_sd_progress(&mut run, &json!({"progress": 0.1}));
+        assert_eq!(run.entry["percent"], json!(42));
+    }
+
+    #[tokio::test]
+    async fn run_sd_job_speichert_bilder_und_antwortet_mit_seed() {
+        use base64::Engine as _;
+        let root = scratch("sdjob");
+        let settings = settings_for(&root);
+        let png = base64::engine::general_purpose::STANDARD.encode(b"PNGDATA");
+        let body = format!(r#"{{"images":["{png}"],"info":{{"all_seeds":[7]}}}}"#);
+        let server = spawn_server(move |request: &str| {
+            if request.starts_with("POST /sdapi/v1/txt2img") {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                return response("200 OK", body.as_bytes());
+            }
+            if request.starts_with("GET /sdapi/v1/progress") {
+                return response(
+                    "200 OK",
+                    br#"{"progress":0.5,"state":{"sampling_steps":4,"sampling_step":2}}"#,
+                );
+            }
+            response("404 Not Found", b"{}")
+        })
+        .await;
+
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("sd-cpp", "sdxl-turbo", sd_params()),
+            JobCancel::new(),
+        );
+        let spawner = JobFakeSpawner::new();
+        let seen: std::cell::RefCell<Vec<Value>> = std::cell::RefCell::new(Vec::new());
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: Some(&server.base),
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job(&mut state, &mut run, &ctx, &mut |_state, entry| {
+            seen.borrow_mut().push(entry["percent"].clone());
+        })
+        .await;
+
+        assert_eq!(run.entry["state"], json!("done"));
+        assert_eq!(run.entry["phase"], json!("done"));
+        assert_eq!(run.entry["percent"], json!(100));
+        let files = run.entry["files"].as_array().expect("Dateien");
+        assert_eq!(files.len(), 1);
+        // Fortschritt aus `/progress` ist während des Laufs angekommen.
+        assert!(seen.borrow().iter().any(|value| value == &json!(50)));
+
+        let posted = server
+            .requests()
+            .into_iter()
+            .find(|request| request.starts_with("POST /sdapi/v1/txt2img"))
+            .expect("txt2img");
+        let payload = request_json(&posted);
+        assert!(payload["prompt"].as_str().unwrap_or("").ends_with("katze"));
+        assert_eq!(payload["seed"], json!(42));
+
+        let id = files[0]["id"].as_str().expect("ID").to_string();
+        let sidecar = std::fs::read_to_string(settings.paths.images_dir.join(format!("{id}.json")))
+            .expect("Sidecar");
+        let meta: Value = serde_json::from_str(&sidecar).expect("JSON");
+        assert_eq!(meta["engineId"], json!("sd-cpp"));
+        assert_eq!(meta["seed"], json!(7));
+        assert_eq!(meta["negative"], json!("blurry"));
+        assert_eq!(meta["prompt"], json!("katze"));
+        assert_ne!(state.gallery_version, "0");
+    }
+
+    #[tokio::test]
+    async fn run_sd_job_ohne_engine_url_meldet_not_ready() {
+        let root = scratch("sdjob-none");
+        let settings = settings_for(&root);
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("sd-cpp", "sdxl-turbo", sd_params()),
+            JobCancel::new(),
+        );
+        let spawner = JobFakeSpawner::new();
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(run.entry["error"], json!("Zuerst ein Modell laden."));
+        assert_eq!(
+            state.job_by_id("img-1-ab").unwrap()["state"],
+            json!("error")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sd_job_ohne_bilder_meldet_leere_antwort() {
+        let root = scratch("sdjob-empty");
+        let settings = settings_for(&root);
+        let server = spawn_server(|request: &str| {
+            if request.starts_with("POST /sdapi/v1/txt2img") {
+                return response("200 OK", br#"{"images":[]}"#);
+            }
+            response("200 OK", br#"{"progress":0}"#)
+        })
+        .await;
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("sd-cpp", "sdxl-turbo", sd_params()),
+            JobCancel::new(),
+        );
+        let spawner = JobFakeSpawner::new();
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: Some(&server.base),
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(run.entry["error"], json!("Leere Antwort von der Engine."));
+    }
+
+    #[tokio::test]
+    async fn run_job_meldet_unbekannte_engine() {
+        let root = scratch("job-unknown");
+        let settings = settings_for(&root);
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("wat", "sdxl-turbo", sd_params()),
+            JobCancel::new(),
+        );
+        let spawner = JobFakeSpawner::new();
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(run.entry["error"], json!("Unbekannte Engine: wat"));
+    }
+
+    #[tokio::test]
+    async fn run_ncnn_job_uebergibt_argumente_und_speichert_bilder() {
+        let root = scratch("ncnnjob");
+        let settings = settings_for(&root);
+        install_manifest(&settings, "ncnn-h3");
+        let spawner = JobFakeSpawner::writing(b"PNGDATA", 0);
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job(
+                "ncnn-h3",
+                "minimax-h3-ncnn",
+                json!({
+                    "steps": 6, "cfg": 1, "sampler": "pdd", "scheduler": "default",
+                    "width": 768, "height": 768, "seed": 11, "batch": 2, "negative": "",
+                    "ramBudget": 2048, "roughMode": "fast",
+                }),
+            ),
+            JobCancel::new(),
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 99,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+
+        assert_eq!(run.entry["state"], json!("done"), "{:?}", run.entry);
+        assert_eq!(run.entry["percent"], json!(100));
+        assert_eq!(run.entry["count"], json!(2));
+        assert_eq!(run.entry["files"].as_array().unwrap().len(), 2);
+        let requests = spawner.requests();
+        assert_eq!(requests.len(), 2);
+        let args = &requests[0].args;
+        assert_eq!(arg_value(args, "-p").as_deref(), Some("katze"));
+        assert_eq!(arg_value(args, "-r").as_deref(), Some("11"));
+        assert_eq!(arg_value(args, "-s").as_deref(), Some("768,768"));
+        assert_eq!(arg_value(args, "--ram-budget").as_deref(), Some("2048"));
+        assert_eq!(arg_value(args, "--rough-mode").as_deref(), Some("fast"));
+        assert_eq!(
+            arg_value(&requests[1].args, "-r").as_deref(),
+            Some("12"),
+            "Seed steigt je Bild um eins"
+        );
+
+        let id = run.entry["files"][0]["id"].as_str().unwrap().to_string();
+        let sidecar =
+            std::fs::read_to_string(settings.paths.images_dir.join(format!("{id}.json"))).unwrap();
+        let meta: Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(meta["engineId"], json!("ncnn-h3"));
+        assert_eq!(meta["sampler"], json!("pdd"));
+        assert_eq!(meta["seed"], json!(11));
+    }
+
+    #[tokio::test]
+    async fn run_ncnn_job_meldet_prozessfehler_mit_stderr() {
+        let root = scratch("ncnnjob-fail");
+        let settings = settings_for(&root);
+        install_manifest(&settings, "ncnn-h3");
+        let spawner = Arc::new(JobFakeSpawner {
+            output: Some(b"PNGDATA".to_vec()),
+            code: 3,
+            stderr: "kaputt im Modell".to_string(),
+            ..JobFakeSpawner::empty()
+        });
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("ncnn-h3", "minimax-h3-ncnn", json!({"batch": 1, "seed": 1})),
+            JobCancel::new(),
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(run.entry["error"], json!("kaputt im Modell"));
+    }
+
+    #[tokio::test]
+    async fn run_ncnn_job_ohne_manifest_meldet_engine_missing() {
+        let root = scratch("ncnnjob-missing");
+        let settings = settings_for(&root);
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("ncnn-h3", "minimax-h3-ncnn", json!({"batch": 1})),
+            JobCancel::new(),
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(
+            run.entry["error"],
+            json!("Das Engine-Backend ist nicht installiert.")
+        );
+        assert_eq!(spawner.requests().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_ncnn_job_abbruch_beendet_den_prozess() {
+        let root = scratch("ncnnjob-cancel");
+        let settings = settings_for(&root);
+        install_manifest(&settings, "ncnn-h3");
+        let cancel = JobCancel::new();
+        let spawner = Arc::new(JobFakeSpawner {
+            immediate: false,
+            cancel_on_spawn: Some(cancel.clone()),
+            ..JobFakeSpawner::empty()
+        });
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("ncnn-h3", "minimax-h3-ncnn", json!({"batch": 1, "seed": 1})),
+            cancel,
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("cancelled"));
+        assert_eq!(run.entry["error"], json!("Abgebrochen."));
+        let process = spawner.last_process().expect("Prozess");
+        assert_eq!(process.orders(), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn run_tela_job_speichert_video_aus_dem_temp_ordner() {
+        let root = scratch("telajob");
+        let settings = settings_for(&root);
+        install_manifest(&settings, "tela");
+        let spawner = JobFakeSpawner::writing(b"MP4DATA", 0);
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job(
+                "tela",
+                "tela-fl2va",
+                json!({
+                    "steps": 20, "cfg": 1, "sampler": "euler", "scheduler": "discrete",
+                    "width": 1280, "height": 704, "seed": 5, "batch": 1, "negative": "",
+                    "frames": 73, "audio": "generate",
+                }),
+            ),
+            JobCancel::new(),
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+
+        assert_eq!(run.entry["state"], json!("done"), "{:?}", run.entry);
+        let files = run.entry["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["ext"], json!(".mp4"));
+        let args = &spawner.requests()[0].args;
+        assert_eq!(args.first().map(String::as_str), Some("render"));
+        assert_eq!(arg_value(args, "--frames").as_deref(), Some("73"));
+        assert_eq!(arg_value(args, "--seed").as_deref(), Some("5"));
+
+        let id = files[0]["id"].as_str().unwrap().to_string();
+        let sidecar =
+            std::fs::read_to_string(settings.paths.images_dir.join(format!("{id}.json"))).unwrap();
+        let meta: Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(meta["kind"], json!("video"));
+        assert_eq!(meta["engineId"], json!("tela"));
+    }
+
+    /// ComfyUI-Server: Prompt, History und Bild-Abruf.
+    async fn comfy_server(history_body: &'static [u8], prompt_body: &'static [u8]) -> TestServer {
+        spawn_server(move |request: &str| {
+            if request.starts_with("POST /prompt") {
+                return response("200 OK", prompt_body);
+            }
+            if request.starts_with("GET /history/") {
+                return response("200 OK", history_body);
+            }
+            if request.starts_with("GET /view?") {
+                return response("200 OK", b"PNGDATA");
+            }
+            if request.starts_with("POST /interrupt") || request.starts_with("POST /queue") {
+                return response("200 OK", b"{}");
+            }
+            response("404 Not Found", b"{}")
+        })
+        .await
+    }
+
+    fn comfy_job() -> Value {
+        image_job(
+            "comfyui",
+            "ckpt:foo",
+            json!({
+                "steps": 20, "cfg": 7, "sampler": "euler_a", "scheduler": "discrete",
+                "width": 1024, "height": 1024, "seed": 3, "batch": 1, "negative": "schlecht",
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn run_comfy_job_speichert_bild_aus_history() {
+        let root = scratch("comfyjob");
+        let mut settings = settings_for(&root);
+        let server = comfy_server(
+            br#"{"p1":{"outputs":{"9":{"images":[{"filename":"a.png","subfolder":"","type":"output"}]}}}}"#,
+            br#"{"prompt_id":"p1"}"#,
+        )
+        .await;
+        settings.comfy.url = server.base.clone();
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(comfy_job(), JobCancel::new());
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+
+        assert_eq!(run.entry["state"], json!("done"), "{:?}", run.entry);
+        let files = run.entry["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        let requests = server.requests();
+        assert_eq!(count_requests(&requests, "GET /history/p1"), 1);
+        assert_eq!(count_requests(&requests, "GET /view?"), 1);
+        let submitted = requests
+            .into_iter()
+            .find(|request| request.starts_with("POST /prompt"))
+            .expect("Prompt");
+        let payload = request_json(&submitted);
+        assert_eq!(payload["client_id"], json!("img-1-ab"));
+        assert_eq!(
+            payload["prompt"]["1"]["inputs"]["ckpt_name"],
+            json!("foo"),
+            "ckpt:-Präfix wird entfernt"
+        );
+        assert_eq!(payload["prompt"]["5"]["inputs"]["seed"], json!(3));
+
+        let id = files[0]["id"].as_str().unwrap().to_string();
+        let sidecar =
+            std::fs::read_to_string(settings.paths.images_dir.join(format!("{id}.json"))).unwrap();
+        let meta: Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(meta["engineId"], json!("comfyui"));
+        assert_eq!(meta["negative"], json!("schlecht"));
+    }
+
+    #[tokio::test]
+    async fn run_comfy_job_meldet_node_errors() {
+        let root = scratch("comfyjob-nodes");
+        let mut settings = settings_for(&root);
+        let server = comfy_server(b"{}", br#"{"node_errors":{"9":{"message":"fehlt"}}}"#).await;
+        settings.comfy.url = server.base.clone();
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(comfy_job(), JobCancel::new());
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        let error = run.entry["error"].as_str().unwrap_or("");
+        assert!(
+            error.starts_with("ComfyUI meldet fehlende Nodes:"),
+            "{error}"
+        );
+        assert!(error.contains("fehlt"));
+    }
+
+    #[tokio::test]
+    async fn run_comfy_job_ohne_prompt_id_meldet_promptfehler() {
+        let root = scratch("comfyjob-noid");
+        let mut settings = settings_for(&root);
+        let server = comfy_server(b"{}", br#"{"prompt_id":""}"#).await;
+        settings.comfy.url = server.base.clone();
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(comfy_job(), JobCancel::new());
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(
+            run.entry["error"],
+            json!("ComfyUI meldet einen Prompt-Fehler.")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_comfy_job_abbruch_schickt_interrupt() {
+        let root = scratch("comfyjob-cancel");
+        let mut settings = settings_for(&root);
+        let server = comfy_server(b"{}", br#"{"prompt_id":"p1"}"#).await;
+        settings.comfy.url = server.base.clone();
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut job = comfy_job();
+        job["cancelRequested"] = json!(true);
+        let mut run = JobRun::new(job, JobCancel::new());
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 5000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        let outcome = run_comfy_job(&mut state, &mut run, &ctx, &mut |_, _| {}).await;
+        assert_eq!(outcome, Err(JobError::Aborted));
+        let requests = server.requests();
+        assert_eq!(count_requests(&requests, "POST /interrupt"), 1);
+        assert_eq!(count_requests(&requests, "POST /queue"), 1);
+    }
+
+    #[tokio::test]
+    async fn run_comfy_job_ohne_history_eintrag_laeuft_in_die_frist() {
+        let root = scratch("comfyjob-timeout");
+        let mut settings = settings_for(&root);
+        let server = comfy_server(b"{}", br#"{"prompt_id":"p1"}"#).await;
+        settings.comfy.url = server.base.clone();
+        let spawner = JobFakeSpawner::new();
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(comfy_job(), JobCancel::new());
+        let ticks = std::sync::atomic::AtomicI64::new(0);
+        let clock = move || (ticks.fetch_add(1, Ordering::SeqCst) * 1000) as f64;
+        let mut timings = fast_job_timings();
+        timings.comfy_timeout = Duration::from_millis(50);
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &clock,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings,
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["state"], json!("error"));
+        assert_eq!(run.entry["error"], json!("Zeitüberschreitung."));
+    }
+
+    #[tokio::test]
+    async fn run_job_setzt_nach_erfolg_finished_at_und_phase() {
+        let root = scratch("job-finish");
+        let settings = settings_for(&root);
+        install_manifest(&settings, "ncnn-h3");
+        let spawner = JobFakeSpawner::writing(b"PNGDATA", 0);
+        let mut state = ImageServiceState::default();
+        let mut run = JobRun::new(
+            image_job("ncnn-h3", "minimax-h3-ncnn", json!({"batch": 1, "seed": 1})),
+            JobCancel::new(),
+        );
+        let ctx = JobContext {
+            settings: &settings,
+            client: &http_client(),
+            spawner: spawner.as_ref(),
+            engine_url: None,
+            platform: "linux",
+            env: &[],
+            clock: &|| 7000.0,
+            random: &|_min, _max| 1,
+            temp_dir: &root,
+            timings: fast_job_timings(),
+        };
+        run_job_into_state(&mut state, &mut run, &ctx).await;
+        assert_eq!(run.entry["finishedAt"], json!(7000));
+        assert_eq!(run.entry["phase"], json!("done"));
+        assert_eq!(run.entry["child"], Value::Null);
+        assert_eq!(run.entry["abort"], Value::Null);
+        assert_eq!(state.job_by_id("img-1-ab").unwrap()["state"], json!("done"));
     }
 }

@@ -38,15 +38,20 @@
 
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::image_download::{self, GalleryItem};
+use crate::image_engine::JobCancel;
 use crate::image_logic::{self, HwInfo, RecommendOptions};
 use crate::image_service::{
-    engine_logs, image_settings, job_activity, merge_image_settings, normalize_comfy_params,
-    public_download, public_job, to_budget, ImagePaths, ImageServiceError, ImageSettings,
+    current_download_guard, delete_model_guard, engine_logs, image_settings, job_activity,
+    merge_image_settings, normalize_comfy_params, public_download, public_job, remove_engine_guard,
+    to_budget, ImagePaths, ImageServiceError, ImageSettings,
 };
 
 /// Engine-ID von ComfyUI. Sie wird nie lokal gestartet, nur geprobt.
@@ -142,6 +147,9 @@ pub struct ImageServiceState {
     /// `state.startedComfy` — der von der App gestartete ComfyUI-Prozess.
     /// Im Port hält das Feld nur den Griff der Laufzeit (im JS ein `ChildProcess`).
     pub started_comfy: Option<Value>,
+    /// `state.download.controller` — das Abbruchsignal des laufenden Downloads.
+    /// Wie im Original gehört es zum Eintrag und wird je Download neu gesetzt.
+    pub download_cancel: JobCancel,
 }
 
 impl Default for ImageServiceState {
@@ -155,6 +163,7 @@ impl Default for ImageServiceState {
             gallery_version: "0".to_string(),
             jobs: Vec::new(),
             started_comfy: None,
+            download_cancel: JobCancel::new(),
         }
     }
 }
@@ -1374,6 +1383,686 @@ pub fn cancel_job(
     })
 }
 
+/* ------------------- Galerie-Version und Downloads --------------------- */
+
+/// `refreshGalleryVersion()`: Galerie neu lesen und Version fortschreiben.
+pub fn refresh_gallery_version(
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+) -> Vec<GalleryItem> {
+    let gallery =
+        image_download::gallery_list(&settings.paths.images_dir, image_download::GALLERY_LIMIT);
+    state.gallery_version = image_download::gallery_version(&gallery);
+    gallery
+}
+
+/// `notifyDownload` sendet höchstens alle 150 ms (`Date.now() - last < 150`).
+pub const NOTIFY_THROTTLE_MS: f64 = 150.0;
+
+/// `notifyDownload(force)`: gedrosselte Fortschrittsmeldung an die Oberfläche.
+///
+/// `last` ist der Zeitpunkt der letzten Meldung; `force` (Abschluss und
+/// Fehler) geht immer sofort raus. Gibt zurück, ob gesendet wurde.
+pub fn notify_download(
+    last: &mut f64,
+    force: bool,
+    now_ms: f64,
+    entry: Option<&Value>,
+    emit: &mut dyn FnMut(Option<Value>),
+) -> bool {
+    if !force && now_ms - *last < NOTIFY_THROTTLE_MS {
+        return false;
+    }
+    *last = now_ms;
+    emit(public_download(entry));
+    true
+}
+
+/// Fehler des Arbeitsteils (aus [`crate::image_download`]).
+pub type WorkerError = image_download::EngineError;
+
+/// Der Arbeitsteil eines Engine-Downloads (`dl.installEngine` im Original).
+///
+/// Tests setzen einen Doppel ein; die Vorgabe [`HttpDownloader`] lädt echt.
+pub trait EngineInstaller: Send + Sync {
+    fn install<'a>(
+        &'a self,
+        engine_id: &'a str,
+        backends_dir: &'a Path,
+        on_progress: &'a mut (dyn FnMut(Value) + Send),
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>>;
+}
+
+/// Der Arbeitsteil eines Modell-Downloads (`dl.downloadModel` im Original).
+pub trait ModelDownloader: Send + Sync {
+    fn download<'a>(
+        &'a self,
+        model_id: &'a str,
+        models_dir: &'a Path,
+        cancel: &'a AtomicBool,
+        on_progress: &'a mut (dyn FnMut(Value) + Send),
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>>;
+}
+
+/// Vorgabe beider Arbeitsteile: echter Download über [`crate::image_download`].
+pub struct HttpDownloader {
+    pub client: reqwest::Client,
+}
+
+impl HttpDownloader {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl EngineInstaller for HttpDownloader {
+    fn install<'a>(
+        &'a self,
+        engine_id: &'a str,
+        backends_dir: &'a Path,
+        on_progress: &'a mut (dyn FnMut(Value) + Send),
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>> {
+        Box::pin(async move {
+            image_download::install_engine(&self.client, engine_id, backends_dir, |progress| {
+                on_progress(progress)
+            })
+            .await
+        })
+    }
+}
+
+impl ModelDownloader for HttpDownloader {
+    fn download<'a>(
+        &'a self,
+        model_id: &'a str,
+        models_dir: &'a Path,
+        cancel: &'a AtomicBool,
+        on_progress: &'a mut (dyn FnMut(Value) + Send),
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>> {
+        Box::pin(async move {
+            let done = image_download::download_model(
+                &self.client,
+                model_id,
+                models_dir,
+                Some(cancel),
+                |progress| on_progress(to_json(&progress)),
+            )
+            .await?;
+            Ok(to_json(&done))
+        })
+    }
+}
+
+/// `Object.assign(entry, patch)` auf `state.download`.
+fn merge_entry(state: &mut ImageServiceState, patch: &Value) {
+    let Some(patch) = patch.as_object() else {
+        return;
+    };
+    if let Some(Value::Object(entry)) = state.download.as_mut() {
+        for (key, value) in patch {
+            entry.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn set_entry_field(state: &mut ImageServiceState, key: &str, value: Value) {
+    if let Some(Value::Object(entry)) = state.download.as_mut() {
+        entry.insert(key.to_string(), value);
+    }
+}
+
+/// `state.download.state` (im JS `entry.state`).
+fn entry_state(state: &ImageServiceState) -> Option<&str> {
+    state
+        .download
+        .as_ref()?
+        .get("state")
+        .and_then(Value::as_str)
+}
+
+/// Wie `controller.abort()`: `None`, sobald das Signal gesetzt ist.
+async fn abortable<F>(cancel: &JobCancel, poll: Duration, future: F) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    let mut future = std::pin::pin!(future);
+    loop {
+        tokio::select! {
+            output = &mut future => return Some(output),
+            _ = tokio::time::sleep(poll) => {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Ende eines Downloads — die drei Fälle des `try/catch` im Original.
+enum DownloadEnd {
+    Ok,
+    Cancelled,
+    Failed(String),
+}
+
+/// Ein laufender Download: Fortschritt, Drosselung und Endzustand.
+///
+/// Entspricht `state.download` plus `lastDownloadNotify` aus der JS-Closure.
+/// Der Zustand selbst bleibt in [`ImageServiceState::download`], damit
+/// `status()` und die Guards ihn live sehen (wie im Original dasselbe Objekt).
+pub struct DownloadRun<'a> {
+    /// `Date.now()`.
+    pub clock: &'a (dyn Fn() -> f64 + Sync),
+    /// `onDownload` des Originals.
+    pub notify: &'a mut (dyn FnMut(Option<Value>) + Send),
+    /// Takt der Abbruch-Prüfung.
+    pub poll: Duration,
+    last_notify: f64,
+}
+
+impl<'a> DownloadRun<'a> {
+    pub fn new(
+        clock: &'a (dyn Fn() -> f64 + Sync),
+        notify: &'a mut (dyn FnMut(Option<Value>) + Send),
+        poll: Duration,
+    ) -> Self {
+        Self {
+            clock,
+            notify,
+            poll,
+            // `let lastDownloadNotify = 0` im Original.
+            last_notify: 0.0,
+        }
+    }
+
+    /// `notifyDownload(force)`.
+    pub fn notify_download(&mut self, force: bool, state: &ImageServiceState) -> bool {
+        let entry = state.download.clone();
+        notify_download(
+            &mut self.last_notify,
+            force,
+            (self.clock)(),
+            entry.as_ref(),
+            self.notify,
+        )
+    }
+
+    /// `Object.assign(entry, progress)` plus gedrosselte Meldung.
+    pub fn progress(&mut self, state: &mut ImageServiceState, patch: &Value) {
+        merge_entry(state, patch);
+        self.notify_download(false, state);
+    }
+
+    /// Führt den Engine-Download aus und schreibt den Endzustand.
+    pub async fn install_engine(
+        &mut self,
+        state: &mut ImageServiceState,
+        settings: &ImageSettings,
+        engine_id: &str,
+        installer: &dyn EngineInstaller,
+    ) -> Value {
+        let cancel = state.download_cancel.clone();
+        let poll = self.poll;
+        let end = {
+            let mut on_progress = |patch: Value| self.progress(state, &patch);
+            let future =
+                installer.install(engine_id, &settings.paths.backends_dir, &mut on_progress);
+            match abortable(&cancel, poll, future).await {
+                None => DownloadEnd::Cancelled,
+                Some(Ok(_)) => DownloadEnd::Ok,
+                Some(Err(error)) => DownloadEnd::Failed(error.to_string()),
+            }
+        };
+        self.finish_download(state, end)
+    }
+
+    /// Führt den Modell-Download aus und schreibt den Endzustand.
+    pub async fn download_model(
+        &mut self,
+        state: &mut ImageServiceState,
+        settings: &ImageSettings,
+        model_id: &str,
+        downloader: &dyn ModelDownloader,
+    ) -> Value {
+        let cancel = state.download_cancel.clone();
+        let poll = self.poll;
+        let end = {
+            let mut on_progress = |progress: Value| {
+                // `Object.assign(entry, progress, { kind: 'model', modelId })`
+                let mut patch = progress;
+                if let Some(map) = patch.as_object_mut() {
+                    map.insert("kind".to_string(), Value::String("model".to_string()));
+                    map.insert("modelId".to_string(), Value::String(model_id.to_string()));
+                }
+                self.progress(state, &patch);
+            };
+            let future = downloader.download(
+                model_id,
+                &settings.paths.models_dir,
+                cancel.flag(),
+                &mut on_progress,
+            );
+            match abortable(&cancel, poll, future).await {
+                None => DownloadEnd::Cancelled,
+                Some(Ok(_)) => DownloadEnd::Ok,
+                Some(Err(error)) => DownloadEnd::Failed(error.to_string()),
+            }
+        };
+        self.finish_download(state, end)
+    }
+
+    fn finish_download(&mut self, state: &mut ImageServiceState, end: DownloadEnd) -> Value {
+        match end {
+            DownloadEnd::Ok => {
+                set_entry_field(state, "state", Value::String("done".to_string()));
+                set_entry_field(state, "phase", Value::String("done".to_string()));
+                set_entry_field(state, "percent", Value::from(100));
+            }
+            DownloadEnd::Cancelled => {
+                // Im Original setzt `cancelDownload` den Zustand schon vorher;
+                // der `catch` ergänzt nur noch den Fehlertext.
+                set_entry_field(state, "state", Value::String("cancelled".to_string()));
+                set_entry_field(state, "error", Value::String("Abgebrochen.".to_string()));
+            }
+            DownloadEnd::Failed(message) => {
+                set_entry_field(state, "state", Value::String("error".to_string()));
+                set_entry_field(state, "error", Value::String(message));
+            }
+        }
+        self.notify_download(true, state);
+        state.download.clone().unwrap_or(Value::Null)
+    }
+}
+
+/// Antwort von `installEngine(id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallStart {
+    /// `{ started: true, engineId }`.
+    Started { engine_id: String },
+    /// `{ alreadyInstalled: true, engineId }`.
+    AlreadyInstalled { engine_id: String },
+}
+
+impl InstallStart {
+    pub fn result(&self) -> Value {
+        let mut out = Map::new();
+        match self {
+            InstallStart::Started { engine_id } => {
+                out.insert("started".into(), Value::Bool(true));
+                out.insert("engineId".into(), Value::String(engine_id.clone()));
+            }
+            InstallStart::AlreadyInstalled { engine_id } => {
+                out.insert("alreadyInstalled".into(), Value::Bool(true));
+                out.insert("engineId".into(), Value::String(engine_id.clone()));
+            }
+        }
+        Value::Object(out)
+    }
+}
+
+/// Antwort von `downloadModel(id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelDownloadStart {
+    /// `{ started: true, modelId }`.
+    Started { model_id: String },
+    /// `{ alreadyInstalled: true, modelId }`.
+    AlreadyInstalled { model_id: String },
+}
+
+impl ModelDownloadStart {
+    pub fn result(&self) -> Value {
+        let mut out = Map::new();
+        match self {
+            ModelDownloadStart::Started { model_id } => {
+                out.insert("started".into(), Value::Bool(true));
+                out.insert("modelId".into(), Value::String(model_id.clone()));
+            }
+            ModelDownloadStart::AlreadyInstalled { model_id } => {
+                out.insert("alreadyInstalled".into(), Value::Bool(true));
+                out.insert("modelId".into(), Value::String(model_id.clone()));
+            }
+        }
+        Value::Object(out)
+    }
+}
+
+/// Fehler vor dem Start eines Downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadStartError {
+    /// Es läuft bereits ein Download (`img.error.downloadRunning`).
+    Running,
+    /// Unbekannte Engine (`img.error.engineUnknown`).
+    EngineUnknown { id: String },
+    /// ComfyUI wird nicht über ModelHarbor geladen (`img.error.comfyNoDownload`).
+    ComfyNoDownload,
+    /// Unbekanntes Modell (`img.error.modelUnknown`).
+    ModelUnknown { id: String },
+}
+
+impl DownloadStartError {
+    /// i18n-Schlüssel für die Oberfläche.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DownloadStartError::Running => "img.error.downloadRunning",
+            DownloadStartError::EngineUnknown { .. } => "img.error.engineUnknown",
+            DownloadStartError::ComfyNoDownload => "img.error.comfyNoDownload",
+            DownloadStartError::ModelUnknown { .. } => "img.error.modelUnknown",
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadStartError::Running => f.write_str("Es läuft bereits ein Download."),
+            DownloadStartError::EngineUnknown { id } => write!(f, "Unbekannte Engine: {id}"),
+            DownloadStartError::ComfyNoDownload => {
+                f.write_str("ComfyUI wird nicht über ModelHarbor heruntergeladen.")
+            }
+            DownloadStartError::ModelUnknown { id } => write!(f, "Unbekanntes Modell: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for DownloadStartError {}
+
+impl From<ImageServiceError> for DownloadStartError {
+    /// `currentDownloadGuard()` meldet ausschließlich „läuft bereits“.
+    fn from(_: ImageServiceError) -> Self {
+        DownloadStartError::Running
+    }
+}
+
+/// `installEngine(engineId)`: Guards, Doppel-Prüfung, Download-Eintrag.
+///
+/// Der Eintrag landet in `state.download` (`state: running`); die Meldung
+/// verschickt der Aufrufer über [`DownloadRun::notify_download`], wie das JS
+/// direkt nach dem Setzen `notifyDownload()` ruft.
+pub fn prepare_engine_install(
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    engine_id: &str,
+    now_ms: f64,
+) -> Result<InstallStart, DownloadStartError> {
+    current_download_guard(state.download.as_ref())?;
+    let Some(def) = image_logic::engine(engine_id) else {
+        return Err(DownloadStartError::EngineUnknown {
+            id: engine_id.to_string(),
+        });
+    };
+    if engine_id == COMFY_ENGINE {
+        return Err(DownloadStartError::ComfyNoDownload);
+    }
+    let installed = image_download::list_installed_engines(&settings.paths.backends_dir);
+    if installed
+        .iter()
+        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(engine_id))
+    {
+        return Ok(InstallStart::AlreadyInstalled {
+            engine_id: engine_id.to_string(),
+        });
+    }
+    let mut entry = Map::new();
+    entry.insert("kind".into(), Value::String("engine".into()));
+    entry.insert("engineId".into(), Value::String(engine_id.to_string()));
+    entry.insert("file".into(), Value::String(def.name.clone()));
+    entry.insert("phase".into(), Value::String("download".into()));
+    entry.insert("state".into(), Value::String("running".into()));
+    entry.insert("percent".into(), Value::from(0));
+    entry.insert("received".into(), Value::from(0));
+    entry.insert("total".into(), Value::Null);
+    entry.insert("startedAt".into(), number_value(now_ms));
+    state.download = Some(Value::Object(entry));
+    state.download_cancel = JobCancel::new();
+    Ok(InstallStart::Started {
+        engine_id: engine_id.to_string(),
+    })
+}
+
+/// `downloadModel(modelId)`: Guards, Doppel-Prüfung, Download-Eintrag.
+pub fn prepare_model_download(
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    model_id: &str,
+    now_ms: f64,
+) -> Result<ModelDownloadStart, DownloadStartError> {
+    current_download_guard(state.download.as_ref())?;
+    let Some(model) = image_logic::model(model_id) else {
+        return Err(DownloadStartError::ModelUnknown {
+            id: model_id.to_string(),
+        });
+    };
+    if model.engine == COMFY_ENGINE {
+        return Err(DownloadStartError::ComfyNoDownload);
+    }
+    if image_download::is_model_installed(&settings.paths.models_dir, model_id) {
+        return Ok(ModelDownloadStart::AlreadyInstalled {
+            model_id: model_id.to_string(),
+        });
+    }
+    let mut entry = Map::new();
+    entry.insert("kind".into(), Value::String("model".into()));
+    entry.insert("modelId".into(), Value::String(model_id.to_string()));
+    entry.insert("file".into(), Value::String(model.name.clone()));
+    entry.insert("phase".into(), Value::String("download".into()));
+    entry.insert("state".into(), Value::String("running".into()));
+    entry.insert("percent".into(), Value::from(0));
+    entry.insert("received".into(), Value::from(0));
+    entry.insert("total".into(), Value::Null);
+    entry.insert("filesDone".into(), Value::from(0));
+    entry.insert("filesTotal".into(), Value::from(model.components.len()));
+    entry.insert("startedAt".into(), number_value(now_ms));
+    state.download = Some(Value::Object(entry));
+    state.download_cancel = JobCancel::new();
+    Ok(ModelDownloadStart::Started {
+        model_id: model_id.to_string(),
+    })
+}
+
+/// Ergebnis von [`install_engine`]: Startantwort plus Endzustand des Eintrags.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallEngineOutcome {
+    pub start: InstallStart,
+    pub entry: Value,
+}
+
+impl InstallEngineOutcome {
+    /// Die Antwort des IPC-Handlers (`{started}` beziehungsweise
+    /// `{alreadyInstalled}`) — im Original schon vor dem Download.
+    pub fn result(&self) -> Value {
+        self.start.result()
+    }
+}
+
+/// Ergebnis von [`download_model`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelDownloadOutcome {
+    pub start: ModelDownloadStart,
+    pub entry: Value,
+}
+
+impl ModelDownloadOutcome {
+    pub fn result(&self) -> Value {
+        self.start.result()
+    }
+}
+
+/// `installEngine(engineId)` samt Download bis zum Endzustand.
+///
+/// Das Original liefert `{started:true}` sofort und arbeitet im Hintergrund
+/// weiter. Hier läuft der Download im selben Future; die Laufzeit startet
+/// diesen Aufruf als Task und gibt `outcome.result()` schon vorher heraus —
+/// dafür gibt es [`prepare_engine_install`] plus [`DownloadRun::install_engine`].
+pub async fn install_engine(
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    engine_id: &str,
+    now_ms: f64,
+    run: &mut DownloadRun<'_>,
+    installer: &dyn EngineInstaller,
+) -> Result<InstallEngineOutcome, DownloadStartError> {
+    let start = prepare_engine_install(state, settings, engine_id, now_ms)?;
+    if matches!(start, InstallStart::AlreadyInstalled { .. }) {
+        return Ok(InstallEngineOutcome {
+            start,
+            entry: Value::Null,
+        });
+    }
+    run.notify_download(false, state);
+    let entry = run
+        .install_engine(state, settings, engine_id, installer)
+        .await;
+    Ok(InstallEngineOutcome { start, entry })
+}
+
+/// `downloadModel(modelId)` samt Download bis zum Endzustand.
+pub async fn download_model(
+    state: &mut ImageServiceState,
+    settings: &ImageSettings,
+    model_id: &str,
+    now_ms: f64,
+    run: &mut DownloadRun<'_>,
+    downloader: &dyn ModelDownloader,
+) -> Result<ModelDownloadOutcome, DownloadStartError> {
+    let start = prepare_model_download(state, settings, model_id, now_ms)?;
+    if matches!(start, ModelDownloadStart::AlreadyInstalled { .. }) {
+        return Ok(ModelDownloadOutcome {
+            start,
+            entry: Value::Null,
+        });
+    }
+    run.notify_download(false, state);
+    let entry = run
+        .download_model(state, settings, model_id, downloader)
+        .await;
+    Ok(ModelDownloadOutcome { start, entry })
+}
+
+/// `cancelDownload()`: bricht den laufenden Download ab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelDownloadOutcome {
+    pub cancelled: bool,
+}
+
+impl CancelDownloadOutcome {
+    /// `{cancelled}` wie im Original.
+    pub fn result(&self) -> Value {
+        json!({ "cancelled": self.cancelled })
+    }
+}
+
+/// `cancelDownload()`: Signal setzen, Zustand `cancelled`, sofort melden.
+pub fn cancel_download(
+    state: &mut ImageServiceState,
+    run: &mut DownloadRun<'_>,
+) -> CancelDownloadOutcome {
+    if entry_state(state) != Some("running") {
+        return CancelDownloadOutcome { cancelled: false };
+    }
+    state.download_cancel.request();
+    set_entry_field(state, "state", Value::String("cancelled".to_string()));
+    run.notify_download(true, state);
+    CancelDownloadOutcome { cancelled: true }
+}
+
+/* ------------------------- Entfernen und Löschen ------------------------ */
+
+/// Fehler von [`remove_engine`].
+#[derive(Debug)]
+pub enum RemoveEngineError {
+    /// Guard aus [`crate::image_service`].
+    Guard(ImageServiceError),
+    /// Löschen des Backend-Ordners.
+    Engine(image_download::EngineError),
+}
+
+impl std::fmt::Display for RemoveEngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoveEngineError::Guard(err) => err.fmt(f),
+            RemoveEngineError::Engine(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RemoveEngineError {}
+
+impl From<ImageServiceError> for RemoveEngineError {
+    fn from(err: ImageServiceError) -> Self {
+        RemoveEngineError::Guard(err)
+    }
+}
+
+impl From<image_download::EngineError> for RemoveEngineError {
+    fn from(err: image_download::EngineError) -> Self {
+        RemoveEngineError::Engine(err)
+    }
+}
+
+/// `removeEngine(engineId)`: Guard prüfen, dann den Backend-Ordner löschen.
+pub fn remove_engine(
+    state: &ImageServiceState,
+    settings: &ImageSettings,
+    engine_id: &str,
+) -> Result<(), RemoveEngineError> {
+    remove_engine_guard(
+        engine_id,
+        state.engine.engine_id.as_deref(),
+        state.download.as_ref(),
+    )?;
+    image_download::remove_engine(&settings.paths.backends_dir, engine_id)?;
+    Ok(())
+}
+
+/// Fehler von [`delete_model`].
+#[derive(Debug)]
+pub enum DeleteModelError {
+    /// Guard aus [`crate::image_service`].
+    Guard(ImageServiceError),
+    /// Löschen des Modellordners.
+    Files(image_download::ImageDownloadError),
+}
+
+impl std::fmt::Display for DeleteModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteModelError::Guard(err) => err.fmt(f),
+            DeleteModelError::Files(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DeleteModelError {}
+
+impl From<ImageServiceError> for DeleteModelError {
+    fn from(err: ImageServiceError) -> Self {
+        DeleteModelError::Guard(err)
+    }
+}
+
+impl From<image_download::ImageDownloadError> for DeleteModelError {
+    fn from(err: image_download::ImageDownloadError) -> Self {
+        DeleteModelError::Files(err)
+    }
+}
+
+/// `deleteModel(modelId)`: Guard prüfen, dann den Modellordner löschen.
+pub fn delete_model(
+    state: &ImageServiceState,
+    settings: &ImageSettings,
+    model_id: &str,
+) -> Result<String, DeleteModelError> {
+    delete_model_guard(
+        model_id,
+        state.engine.model_id.as_deref(),
+        state.download.as_ref(),
+    )?;
+    Ok(image_download::delete_model_files(
+        &settings.paths.models_dir,
+        model_id,
+    )?)
+}
+
 /// `stop()`: Zustandsbereinigung ohne Prozess-Kill.
 ///
 /// Wie im Original bleiben `engineId`/`modelId`/`url` und die Job-Historie
@@ -1391,6 +2080,8 @@ mod tests {
     use crate::image_logic::GpuInfo;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     fn data_dir() -> PathBuf {
         PathBuf::from("/srv/modelharbor/data")
@@ -2693,5 +3384,490 @@ mod tests {
         // `jobs` bleibt im JS unangetastet — `jobStatus` findet alte Jobs weiter.
         assert_eq!(state.jobs.len(), 1);
         assert!(job_status(&state, &outcome.job_id).is_some());
+    }
+
+    /* ------------------------ Downloads ------------------------- */
+
+    /// Installer-Doppel: meldet Fortschritt, wartet optional und endet dann.
+    struct FakeInstaller {
+        progress: Vec<Value>,
+        outcome: Result<Value, String>,
+        delay: Duration,
+    }
+
+    impl FakeInstaller {
+        fn ok(progress: Vec<Value>) -> Self {
+            Self {
+                progress,
+                outcome: Ok(json!({"id": "ncnn-h3"})),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn failing(progress: Vec<Value>) -> Self {
+            Self {
+                progress,
+                outcome: Err("Netz weg".to_string()),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn hanging() -> Self {
+            Self {
+                progress: vec![json!({"percent": 5})],
+                outcome: Ok(json!({})),
+                delay: Duration::from_secs(30),
+            }
+        }
+    }
+
+    impl EngineInstaller for FakeInstaller {
+        fn install<'a>(
+            &'a self,
+            _engine_id: &'a str,
+            _backends_dir: &'a Path,
+            on_progress: &'a mut (dyn FnMut(Value) + Send),
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>>
+        {
+            let progress = self.progress.clone();
+            let outcome = self.outcome.clone();
+            let delay = self.delay;
+            Box::pin(async move {
+                for patch in progress {
+                    on_progress(patch);
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(delay).await;
+                match outcome {
+                    Ok(value) => Ok(value),
+                    Err(message) => Err(WorkerError::Unknown(message)),
+                }
+            })
+        }
+    }
+
+    /// Downloader-Attrappe für Modell-Downloads.
+    struct FakeDownloader {
+        progress: Vec<Value>,
+        fail: bool,
+    }
+
+    impl ModelDownloader for FakeDownloader {
+        fn download<'a>(
+            &'a self,
+            _model_id: &'a str,
+            _models_dir: &'a Path,
+            _cancel: &'a AtomicBool,
+            on_progress: &'a mut (dyn FnMut(Value) + Send),
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, WorkerError>> + Send + 'a>>
+        {
+            let progress = self.progress.clone();
+            let fail = self.fail;
+            Box::pin(async move {
+                for patch in progress {
+                    on_progress(patch);
+                    tokio::task::yield_now().await;
+                }
+                if fail {
+                    return Err(WorkerError::Unknown("kaputt".to_string()));
+                }
+                Ok(json!({"modelId": "sdxl-turbo"}))
+            })
+        }
+    }
+
+    /// Legt ein installiertes Engine-Manifest samt Binary an.
+    fn install_manifest(settings: &ImageSettings, engine_id: &str) -> PathBuf {
+        let dir = settings.paths.backends_dir.join(engine_id);
+        std::fs::create_dir_all(&dir).expect("Backend-Ordner");
+        let binary = dir.join(format!("{engine_id}-binary"));
+        std::fs::write(&binary, b"bin").expect("Binary");
+        std::fs::write(
+            dir.join("modelharbor-image-engine.json"),
+            json!({
+                "id": engine_id,
+                "label": engine_id,
+                "release": "v1",
+                "serverPath": binary.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("Manifest");
+        binary
+    }
+
+    #[test]
+    fn notify_download_drosselt_und_sendet_force_sofort() {
+        let entry = json!({"kind": "engine", "state": "running", "percent": 10});
+        let mut sent = Vec::new();
+        let mut last = 0.0;
+        assert!(notify_download(
+            &mut last,
+            false,
+            1_000.0,
+            Some(&entry),
+            &mut |value| { sent.push(value) }
+        ));
+        // 100 ms später: gedrosselt.
+        assert!(!notify_download(
+            &mut last,
+            false,
+            1_100.0,
+            Some(&entry),
+            &mut |value| { sent.push(value) }
+        ));
+        assert_eq!(sent.len(), 1);
+        // Abschluss geht immer sofort raus.
+        assert!(notify_download(
+            &mut last,
+            true,
+            1_120.0,
+            Some(&entry),
+            &mut |value| { sent.push(value) }
+        ));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].as_ref().unwrap()["percent"], json!(10));
+    }
+
+    #[test]
+    fn prepare_engine_install_blockt_laufenden_download() {
+        let root = temp_dir("dl-guard");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState {
+            download: Some(json!({"state": "running"})),
+            ..Default::default()
+        };
+        let error = prepare_engine_install(&mut state, &settings, "ncnn-h3", 1_000.0).unwrap_err();
+        assert_eq!(error, DownloadStartError::Running);
+        assert_eq!(error.code(), "img.error.downloadRunning");
+        // Der laufende Eintrag bleibt unangetastet.
+        assert_eq!(state.download.as_ref().unwrap()["state"], json!("running"));
+    }
+
+    #[test]
+    fn prepare_engine_install_meldet_unbekannte_engine() {
+        let root = temp_dir("dl-unknown");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let error = prepare_engine_install(&mut state, &settings, "wat", 1_000.0).unwrap_err();
+        assert_eq!(
+            error,
+            DownloadStartError::EngineUnknown { id: "wat".into() }
+        );
+        assert_eq!(error.code(), "img.error.engineUnknown");
+        assert!(state.download.is_none());
+    }
+
+    #[test]
+    fn prepare_engine_install_meldet_comfy_ohne_download() {
+        let root = temp_dir("dl-comfy");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let error =
+            prepare_engine_install(&mut state, &settings, COMFY_ENGINE, 1_000.0).unwrap_err();
+        assert_eq!(error, DownloadStartError::ComfyNoDownload);
+        assert_eq!(error.code(), "img.error.comfyNoDownload");
+    }
+
+    #[test]
+    fn prepare_engine_install_meldet_bereits_installiert() {
+        let root = temp_dir("dl-installed");
+        let settings = settings_at(&root);
+        install_manifest(&settings, "ncnn-h3");
+        let mut state = ImageServiceState::default();
+        let start = prepare_engine_install(&mut state, &settings, "ncnn-h3", 1_000.0).unwrap();
+        assert_eq!(
+            start,
+            InstallStart::AlreadyInstalled {
+                engine_id: "ncnn-h3".into()
+            }
+        );
+        assert_eq!(
+            start.result(),
+            json!({"alreadyInstalled": true, "engineId": "ncnn-h3"})
+        );
+        assert!(state.download.is_none());
+    }
+
+    #[test]
+    fn prepare_model_download_meldet_unbekanntes_modell() {
+        let root = temp_dir("dl-model-unknown");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let error = prepare_model_download(&mut state, &settings, "wat", 1_000.0).unwrap_err();
+        assert_eq!(error, DownloadStartError::ModelUnknown { id: "wat".into() });
+    }
+
+    #[tokio::test]
+    async fn install_engine_fuehrt_zustand_bis_done() {
+        let root = temp_dir("dl-engine-done");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let ticks = std::sync::atomic::AtomicI64::new(900);
+        let clock = move || (ticks.fetch_add(1, Ordering::SeqCst) + 100) as f64;
+        let installer = FakeInstaller::ok(vec![
+            json!({"phase": "download", "engineId": "ncnn-h3", "file": "x.zip", "received": 10, "total": 100, "percent": 10.0}),
+            json!({"phase": "download", "engineId": "ncnn-h3", "received": 50, "percent": 50.0}),
+            json!({"phase": "extract", "engineId": "ncnn-h3", "percent": 100.0}),
+        ]);
+        let mut notifications: Vec<Option<Value>> = Vec::new();
+        let outcome = {
+            let mut notify = |value: Option<Value>| notifications.push(value);
+            let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+            install_engine(
+                &mut state, &settings, "ncnn-h3", 1_000.0, &mut run, &installer,
+            )
+            .await
+        }
+        .expect("Start");
+
+        assert_eq!(
+            outcome.result(),
+            json!({"started": true, "engineId": "ncnn-h3"})
+        );
+        assert_eq!(state.download.as_ref().unwrap()["state"], json!("done"));
+        assert_eq!(state.download.as_ref().unwrap()["phase"], json!("done"));
+        assert_eq!(state.download.as_ref().unwrap()["percent"], json!(100));
+        assert_eq!(state.download.as_ref().unwrap()["received"], json!(50));
+        assert_eq!(state.download.as_ref().unwrap()["kind"], json!("engine"));
+        // Erste Meldung beim Start, Abschlussmeldung — dazwischen gedrosselt.
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(
+            notifications[0].as_ref().unwrap()["state"],
+            json!("running")
+        );
+        assert_eq!(notifications[1].as_ref().unwrap()["state"], json!("done"));
+    }
+
+    #[tokio::test]
+    async fn install_engine_setzt_fehlerzustand_mit_text() {
+        let root = temp_dir("dl-engine-error");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let clock = || 5_000.0;
+        let installer = FakeInstaller::failing(vec![json!({"percent": 12.0})]);
+        let mut sent = 0usize;
+        {
+            let mut notify = |_value: Option<Value>| sent += 1;
+            let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+            install_engine(
+                &mut state, &settings, "ncnn-h3", 1_000.0, &mut run, &installer,
+            )
+            .await
+            .expect("Start");
+        }
+
+        let entry = state.download.clone().unwrap();
+        assert_eq!(entry["state"], json!("error"));
+        assert!(entry["error"].as_str().unwrap_or("").contains("Netz weg"));
+        assert_eq!(sent, 2, "Start plus Abschluss-Fehler");
+    }
+
+    #[tokio::test]
+    async fn install_engine_bricht_laufenden_download_ab() {
+        let root = temp_dir("dl-engine-cancel");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        prepare_engine_install(&mut state, &settings, "ncnn-h3", 1_000.0).expect("Eintrag");
+        let cancel = state.download_cancel.clone();
+        let installer = Arc::new(FakeInstaller::hanging());
+        let settings_for_task = settings.clone();
+
+        let task = tokio::spawn(async move {
+            let clock = || 1_000.0;
+            let mut notify = |_value: Option<Value>| {};
+            let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+            run.install_engine(
+                &mut state,
+                &settings_for_task,
+                "ncnn-h3",
+                installer.as_ref(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.request();
+        let entry = task.await.expect("Task");
+        assert_eq!(entry["state"], json!("cancelled"));
+        assert_eq!(entry["error"], json!("Abgebrochen."));
+    }
+
+    #[tokio::test]
+    async fn download_model_fuehrt_zustand_bis_done() {
+        let root = temp_dir("dl-model-done");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let clock = || 5_000.0;
+        let downloader = FakeDownloader {
+            progress: vec![
+                json!({"modelId": "sdxl-turbo", "file": "a.safetensors", "role": "model",
+                       "doneBytes": 5, "totalBytes": 10, "filesDone": 0, "filesTotal": 1,
+                       "received": 5, "fileTotal": 10, "percent": 50.0}),
+                json!({"modelId": "sdxl-turbo", "doneBytes": 10, "totalBytes": 10,
+                       "filesDone": 1, "filesTotal": 1, "percent": 100.0, "phase": "done"}),
+            ],
+            fail: false,
+        };
+        let mut sent = 0usize;
+        let outcome = {
+            let mut notify = |_value: Option<Value>| sent += 1;
+            let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+            download_model(
+                &mut state,
+                &settings,
+                "sdxl-turbo",
+                1_000.0,
+                &mut run,
+                &downloader,
+            )
+            .await
+        }
+        .expect("Start");
+
+        assert_eq!(
+            outcome.result(),
+            json!({"started": true, "modelId": "sdxl-turbo"})
+        );
+        let entry = state.download.clone().unwrap();
+        assert_eq!(entry["state"], json!("done"));
+        assert_eq!(entry["phase"], json!("done"));
+        assert_eq!(entry["percent"], json!(100));
+        assert_eq!(entry["filesDone"], json!(1));
+        assert_eq!(entry["kind"], json!("model"));
+        assert_eq!(entry["modelId"], json!("sdxl-turbo"));
+        assert!(sent >= 2);
+    }
+
+    #[tokio::test]
+    async fn download_model_setzt_fehlerzustand() {
+        let root = temp_dir("dl-model-error");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        let clock = || 5_000.0;
+        let downloader = FakeDownloader {
+            progress: vec![json!({"percent": 3.0})],
+            fail: true,
+        };
+        {
+            let mut notify = |_value: Option<Value>| {};
+            let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+            download_model(
+                &mut state,
+                &settings,
+                "sdxl-turbo",
+                1_000.0,
+                &mut run,
+                &downloader,
+            )
+            .await
+            .expect("Start");
+        }
+        let entry = state.download.clone().unwrap();
+        assert_eq!(entry["state"], json!("error"));
+        assert!(entry["error"].as_str().unwrap_or("").contains("kaputt"));
+    }
+
+    #[test]
+    fn cancel_download_ohne_laufenden_download_ist_false() {
+        let mut state = ImageServiceState::default();
+        let clock = || 5_000.0;
+        let mut sent = 0usize;
+        let mut notify = |_value: Option<Value>| sent += 1;
+        let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+        let outcome = cancel_download(&mut state, &mut run);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.result(), json!({"cancelled": false}));
+        assert_eq!(sent, 0);
+    }
+
+    #[test]
+    fn cancel_download_setzt_zustand_und_signal() {
+        let mut state = ImageServiceState {
+            download: Some(json!({"kind": "engine", "state": "running", "percent": 30})),
+            ..Default::default()
+        };
+        let clock = || 5_000.0;
+        let mut sent: Vec<Option<Value>> = Vec::new();
+        let mut notify = |value: Option<Value>| sent.push(value);
+        let mut run = DownloadRun::new(&clock, &mut notify, Duration::from_millis(5));
+        let outcome = cancel_download(&mut state, &mut run);
+        assert!(outcome.cancelled);
+        assert!(state.download_cancel.is_cancelled());
+        assert_eq!(
+            state.download.as_ref().unwrap()["state"],
+            json!("cancelled")
+        );
+        assert_eq!(sent.len(), 1);
+        let pushed = sent[0].as_ref().expect("Meldung");
+        assert_eq!(pushed["state"], json!("cancelled"));
+        assert_eq!(pushed["percent"], json!(30));
+    }
+
+    #[test]
+    fn delete_model_loescht_den_modellordner() {
+        let root = temp_dir("del-model");
+        let settings = settings_at(&root);
+        let state = ImageServiceState::default();
+        install_model(&settings.paths.models_dir, "sdxl-turbo");
+        let dir = settings.paths.models_dir.join("sdxl-turbo");
+        assert!(dir.exists());
+        let removed = delete_model(&state, &settings, "sdxl-turbo").expect("Löschung");
+        assert_eq!(removed, "sdxl-turbo");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn delete_model_blockt_geladenes_modell() {
+        let root = temp_dir("del-model-loaded");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        state.engine.model_id = Some("sdxl-turbo".to_string());
+        install_model(&settings.paths.models_dir, "sdxl-turbo");
+        let error = delete_model(&state, &settings, "sdxl-turbo").unwrap_err();
+        assert!(matches!(
+            error,
+            DeleteModelError::Guard(ImageServiceError::ModelLoaded)
+        ));
+        assert!(settings.paths.models_dir.join("sdxl-turbo").exists());
+    }
+
+    #[test]
+    fn remove_engine_entfernt_den_backend_ordner() {
+        let root = temp_dir("del-engine");
+        let settings = settings_at(&root);
+        let state = ImageServiceState::default();
+        let binary = install_manifest(&settings, "ncnn-h3");
+        assert!(binary.exists());
+        remove_engine(&state, &settings, "ncnn-h3").expect("Entfernen");
+        assert!(!settings.paths.backends_dir.join("ncnn-h3").exists());
+    }
+
+    #[test]
+    fn remove_engine_blockt_laufende_engine() {
+        let root = temp_dir("del-engine-busy");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        state.engine.engine_id = Some("ncnn-h3".to_string());
+        install_manifest(&settings, "ncnn-h3");
+        let error = remove_engine(&state, &settings, "ncnn-h3").unwrap_err();
+        assert!(matches!(
+            error,
+            RemoveEngineError::Guard(ImageServiceError::EngineInUse)
+        ));
+    }
+
+    #[test]
+    fn refresh_gallery_version_setzt_die_version() {
+        use crate::image_download;
+        let root = temp_dir("gallery-version");
+        let settings = settings_at(&root);
+        let mut state = ImageServiceState::default();
+        assert_eq!(state.gallery_version, "0");
+        let meta = serde_json::Map::new();
+        image_download::save_image(&settings.paths.images_dir, b"PNG", &meta).expect("Bild");
+        let gallery = refresh_gallery_version(&mut state, &settings);
+        assert_eq!(gallery.len(), 1);
+        assert_ne!(state.gallery_version, "0");
+        assert!(state.gallery_version.contains(':'));
     }
 }
