@@ -580,13 +580,17 @@ fn map_tar(err: io::Error) -> ArchiveError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     /// Minimaler ZIP-Builder (Store), damit die Tests ohne Fixture-Dateien
     /// auskommen und jede Header-Lüge selbst gesetzt werden kann.
-    fn build_zip(entries: &[(&str, &[u8], u32, u16, u32)]) -> Vec<u8> {
+    ///
+    /// `pub(crate)`, weil der No-Panic-Harness (`crate::no_panic`) dieselben
+    /// Basis-Archive mutiert — eine zweite Kopie des Builders würde mit jedem
+    /// neuen Test auseinanderlaufen.
+    pub(crate) fn build_zip(entries: &[(&str, &[u8], u32, u16, u32)]) -> Vec<u8> {
         // Tuple: Name, Inhalt (roh), Unix-Modus, Methode, deklarierte Größe
         let mut out: Vec<u8> = Vec::new();
         let mut central: Vec<u8> = Vec::new();
@@ -1006,7 +1010,7 @@ mod tests {
     /// Roh-Header bauen: `Builder::append_data` validiert den Namen und verweigert
     /// deshalb absichtlich bösartige Einträge (`..`, absolut) — die wollen wir aber
     /// genau testen. Darum schreiben wir den Namen direkt ins GNU-Header-Feld.
-    fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, data) in entries {
             let mut header = tar::Header::new_gnu();

@@ -45,6 +45,9 @@ pub mod window_guard;
 pub(crate) mod test_https;
 
 #[cfg(test)]
+mod no_panic;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn scaffold_compiles() {
