@@ -78,8 +78,8 @@ pub struct ImagePaths {
 }
 
 impl ImagePaths {
-    /// JSON-Form, wie sie in den Einstellungen steht.
-    fn to_map(&self) -> Map<String, Value> {
+    /// JSON-Form, wie sie in den Einstellungen steht (`camelCase`, wie im JS).
+    pub fn to_map(&self) -> Map<String, Value> {
         let mut map = Map::new();
         map.insert("modelsDir".into(), path_value(&self.models_dir));
         map.insert("backendsDir".into(), path_value(&self.backends_dir));

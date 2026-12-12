@@ -212,6 +212,22 @@ pub fn models() -> &'static [ModelInfo] {
     &catalog().models
 }
 
+/// Die Modelleinträge als Roh-JSON — für Stellen, die das `...entry`-Spread
+/// des JS nachbilden und dabei Felder brauchen, die [`ModelInfo`] nicht führt
+/// (etwa `experimental`).
+pub fn models_json() -> &'static [Value] {
+    static CELL: OnceLock<Vec<Value>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let catalog: Value =
+            serde_json::from_str(CATALOG_JSON).expect("eingebetteter Bilder-Katalog ist gültig");
+        catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
 /// Engine-IDs in Katalogreihenfolge.
 pub fn engine_ids() -> &'static [String] {
     &catalog().engine_ids
@@ -248,6 +264,8 @@ pub fn engine_supports(model_id: &str) -> Supports {
 pub struct GpuInfo {
     pub name: Option<String>,
     pub vendor: Option<String>,
+    // `vramGB` (nicht `vramGb`): Feldname des Scanners und der Oberfläche.
+    #[serde(rename = "vramGB")]
     pub vram_gb: Option<f64>,
 }
 
@@ -256,6 +274,7 @@ pub struct GpuInfo {
 #[serde(rename_all = "camelCase", default)]
 pub struct HwInfo {
     pub gpus: Vec<GpuInfo>,
+    #[serde(rename = "totalMemGB")]
     pub total_mem_gb: Option<f64>,
     pub platform: Option<String>,
     pub arch: Option<String>,
@@ -265,8 +284,10 @@ pub struct HwInfo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareBudget {
+    #[serde(rename = "vramGB")]
     pub vram_gb: f64,
     pub gpu: Option<String>,
+    #[serde(rename = "ramGB")]
     pub ram_gb: f64,
     pub platform: String,
     pub arch: String,
@@ -400,9 +421,9 @@ pub struct FitVars {
     pub need_disk: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_disk: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "vramGB", skip_serializing_if = "Option::is_none")]
     pub vram_gb: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ramGB", skip_serializing_if = "Option::is_none")]
     pub ram_gb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -416,10 +437,15 @@ pub struct FitVars {
 pub struct ModelFit {
     pub disk_ok: bool,
     pub offload: bool,
+    #[serde(rename = "needVramGB")]
     pub need_vram_gb: f64,
+    #[serde(rename = "needRamGB")]
     pub need_ram_gb: f64,
+    #[serde(rename = "vramGB")]
     pub vram_gb: f64,
+    #[serde(rename = "ramGB")]
     pub ram_gb: f64,
+    #[serde(rename = "freeDiskGB")]
     pub free_disk_gb: Option<f64>,
     pub verdict: Verdict,
     pub label_key: String,
