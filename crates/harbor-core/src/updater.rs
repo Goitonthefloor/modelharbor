@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
@@ -204,7 +205,7 @@ pub fn is_newer_version(latest: Option<&str>, current: Option<&str>) -> bool {
 /* --------------------------- Asset-Auswahl --------------------------- */
 
 /// Ein Release-Asset. `sha256` ist bereits ohne `sha256:`-Präfix.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Asset {
     pub name: String,
     pub url: String,
@@ -277,7 +278,7 @@ fn lock_digests() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 }
 
 /// GitHub liefert `sha256:<hex>`; ohne Digest bleibt das Feld `None`.
-fn digest_of(asset: &Value) -> Option<String> {
+pub(crate) fn digest_of(asset: &Value) -> Option<String> {
     let raw = asset["digest"].as_str().unwrap_or("");
     let hex = match raw.get(..7) {
         Some(prefix) if prefix.eq_ignore_ascii_case("sha256:") => &raw[7..],
