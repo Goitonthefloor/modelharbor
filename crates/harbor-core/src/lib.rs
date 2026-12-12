@@ -24,6 +24,7 @@ pub mod integrity;
 pub mod kv;
 pub mod library;
 pub mod logging;
+pub mod model_download;
 pub mod model_settings;
 pub mod paths;
 pub mod presets;
