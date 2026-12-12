@@ -20,9 +20,9 @@
 //! Ohne diesen Schritt startet `llama-server` auf macOS nicht — der Aufruf
 //! muss dort in der Shell landen, nicht hier.
 //!
-//! Das ONNX-Backend wird von [`install_backend`] abgelehnt: seine Installation
-//! läuft über die Python-Runtime (`installOnnxBackend`, inklusive `uv`-Download)
-//! und ist Teil des Folgeslices.
+//! Das ONNX-Backend hat kein Archiv: [`install_backend`] reicht es an
+//! [`crate::onnx_backend::install_onnx_backend`] weiter (Python-Venv, uv,
+//! Hash-Lock). Die Fortschrittsform bleibt dieselbe.
 //!
 //! ## Reihenfolge (wie im Original)
 //!
@@ -38,6 +38,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -46,6 +47,9 @@ use crate::archive::{self, ArchiveError, Budget};
 use crate::backends::{self, Arch, BackendError, InstalledBackend, Platform};
 use crate::download::{self, DownloadError};
 use crate::integrity::{self, Expected, IntegrityError};
+use crate::onnx_backend::{
+    self, CommandRunner, OnnxContext, OnnxInstallError, SystemCommandRunner,
+};
 use crate::paths::{self, PathError};
 
 /// Wie tief `findServerBinary` sucht (JS: `if (depth > 4) return;`).
@@ -58,8 +62,10 @@ pub const TMP_DIR: &str = ".tmp";
 ///
 /// `platform`/`arch` sind injizierbar, weil die Tests sonst nur das Backend
 /// der eigenen Plattform prüfen könnten; `release_api`/`prism_release_api`
-/// zeigen in Tests auf einen lokalen HTTP-Server.
-#[derive(Debug, Clone)]
+/// zeigen in Tests auf einen lokalen HTTP-Server. `uv_release_api` und
+/// `runner` gehören zum ONNX-Pfad ([`crate::onnx_backend`]): dort wird `uv`
+/// geladen und Python/venv/pip werden gestartet.
+#[derive(Clone)]
 pub struct InstallContext {
     pub client: reqwest::Client,
     pub platform: Platform,
@@ -68,6 +74,23 @@ pub struct InstallContext {
     pub release_api: String,
     /// Release-Liste des PrismML-Forks ([`backends::PRISM_RELEASES_API`]).
     pub prism_release_api: String,
+    /// Release-Endpunkt von astral/uv ([`onnx_backend::UV_RELEASES_API`]).
+    pub uv_release_api: String,
+    /// Prozessaufrufe des ONNX-Pfads; Vorgabe startet echte Prozesse.
+    pub runner: Arc<dyn CommandRunner + Send + Sync>,
+}
+
+impl std::fmt::Debug for InstallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallContext")
+            .field("platform", &self.platform)
+            .field("arch", &self.arch)
+            .field("release_api", &self.release_api)
+            .field("prism_release_api", &self.prism_release_api)
+            .field("uv_release_api", &self.uv_release_api)
+            .field("runner", &"<CommandRunner>")
+            .finish()
+    }
 }
 
 impl InstallContext {
@@ -79,6 +102,8 @@ impl InstallContext {
             arch,
             release_api: backends::LLAMA_RELEASES_API.to_string(),
             prism_release_api: backends::PRISM_RELEASES_API.to_string(),
+            uv_release_api: onnx_backend::UV_RELEASES_API.to_string(),
+            runner: Arc::new(SystemCommandRunner),
         }
     }
 
@@ -107,6 +132,18 @@ impl InstallContext {
     ) -> Self {
         self.release_api = release_api.into();
         self.prism_release_api = prism.into();
+        self
+    }
+
+    /// Ersetzt den uv-Release-Endpunkt (Tests, Spiegel).
+    pub fn with_uv_release_api(mut self, api: impl Into<String>) -> Self {
+        self.uv_release_api = api.into();
+        self
+    }
+
+    /// Ersetzt die Prozessaufrufe des ONNX-Pfads (Tests).
+    pub fn with_runner(mut self, runner: Arc<dyn CommandRunner + Send + Sync>) -> Self {
+        self.runner = runner;
         self
     }
 }
@@ -144,10 +181,8 @@ pub enum InstallError {
         platform: &'static str,
         arch: &'static str,
     },
-    /// ONNX läuft über die Python-Runtime; der Pfad kommt im Folgeslice.
-    /// Gemeldet wird der Zustand, den die Installation herstellen würde:
-    /// `error.onnxBackendMissing`.
-    OnnxNotPorted { id: String },
+    /// Der ONNX-Zweig meldet seine eigenen Fehler (Python, uv, venv, Lock).
+    Onnx(OnnxInstallError),
     /// Release-Liste nicht abrufbar/leer.
     Release(backends::ReleaseError),
     /// Asset fehlt oder Katalogregel kaputt.
@@ -172,7 +207,7 @@ impl InstallError {
         match self {
             InstallError::Unknown { .. } => "error.backendUnknown",
             InstallError::PlatformMismatch { .. } => "error.platformMismatch",
-            InstallError::OnnxNotPorted { .. } => "error.onnxBackendMissing",
+            InstallError::Onnx(err) => err.key(),
             InstallError::Release(err) => err.key(),
             InstallError::Asset(err) => err.key(),
             InstallError::Download(err) => err.key(),
@@ -197,7 +232,7 @@ impl InstallError {
                 ("platform", (*platform).to_string()),
                 ("arch", (*arch).to_string()),
             ],
-            InstallError::OnnxNotPorted { id } => vec![("id", id.clone())],
+            InstallError::Onnx(err) => err.detail(),
             InstallError::Release(err) => match err {
                 backends::ReleaseError::Http { status } => vec![("status", status.to_string())],
                 backends::ReleaseError::Network(detail) => vec![("detail", detail.clone())],
@@ -392,11 +427,23 @@ where
         });
     }
     if def.onnx {
-        // ONNX-Backends laufen über die Python-Runtime (`installOnnxBackend`):
-        // eigener Ablauf mit uv/venv, eigener Folgeslice.
-        return Err(InstallError::OnnxNotPorted {
-            id: backend_id.to_string(),
-        });
+        // ONNX hat kein llama.cpp-Archiv: das venv ist das Backend
+        // (`installOnnxBackend`). Eigene Zustandsmaschine in
+        // [`crate::onnx_backend`], mit denselben Fortschrittsereignissen.
+        let onnx_ctx = OnnxContext {
+            client: ctx.client.clone(),
+            platform: ctx.platform,
+            arch: ctx.arch,
+            uv_release_api: ctx.uv_release_api.clone(),
+        };
+        return onnx_backend::install_onnx_backend(
+            &onnx_ctx,
+            install_root,
+            ctx.runner.as_ref(),
+            on_progress,
+        )
+        .await
+        .map_err(InstallError::Onnx);
     }
 
     let release = if def.prism {
@@ -964,16 +1011,36 @@ mod tests {
         assert_eq!(error.detail(), vec![("id", "gibt-es-nicht".to_string())]);
     }
 
+    /// Doppel für den ONNX-Zweig: kein System-Python, und der uv-Download
+    /// scheitert (Release-API zeigt ins Leere).
+    struct NoPythonRunner;
+
+    impl CommandRunner for NoPythonRunner {
+        fn run(&self, _program: &str, _args: &[String]) -> onnx_backend::CapturedOutput {
+            onnx_backend::CapturedOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "kein Python".to_string(),
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn onnx_backend_verweist_auf_den_folgeslice() {
-        let ctx = context("http://127.0.0.1:1", Platform::Linux, Arch::X64);
-        let root = scratch("onnx");
+    async fn onnx_backend_wird_an_den_python_installer_verdrahtet() {
+        let root = scratch("onnx-dispatch");
+        let ctx = InstallContext::new(Platform::Linux, Arch::X64)
+            .with_uv_release_api("http://127.0.0.1:1/uv/latest")
+            .with_runner(std::sync::Arc::new(NoPythonRunner));
         let error = install_backend(&ctx, &root, "onnx", |_| {})
             .await
-            .expect_err("ONNX ist noch nicht portiert");
-
-        assert_eq!(error.key(), "error.onnxBackendMissing");
-        assert!(matches!(error, InstallError::OnnxNotPorted { .. }));
+            .expect_err("weder System-Python noch uv");
+        assert_eq!(error.key(), "error.onnxPythonMissing");
+        assert!(matches!(error, InstallError::Onnx(_)));
+        // Der ONNX-Zweig lief los: der Anker landet vor dem venv.
+        assert!(root
+            .join("onnx")
+            .join(onnx_backend::ONNX_REQUIREMENTS)
+            .is_file());
     }
 
     #[test]

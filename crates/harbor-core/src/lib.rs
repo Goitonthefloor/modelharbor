@@ -29,6 +29,7 @@ pub mod logging;
 pub mod model_backend;
 pub mod model_download;
 pub mod model_settings;
+pub mod onnx_backend;
 pub mod paths;
 pub mod presets;
 pub mod runtime;

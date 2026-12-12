@@ -20,6 +20,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use flate2::read::GzDecoder;
+
 /// 16 GiB entpackt — echte CUDA/ROCm-Builds passen, Sprengsätze nicht.
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Backend-Archive haben ein paar hundert Einträge, nie 20 000.
@@ -150,7 +152,10 @@ pub fn extract(archive: &Path, target: &Path, budget: Budget) -> Result<Extracte
     if name.ends_with(".zip") {
         return extract_zip(archive, target, budget);
     }
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar") {
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return extract_tar_gz(archive, target, budget);
+    }
+    if name.ends_with(".tar") {
         return extract_tar(archive, target, budget);
     }
     Err(ArchiveError::Unsupported {
@@ -230,10 +235,36 @@ pub fn extract_tar(
     target: &Path,
     budget: Budget,
 ) -> Result<Extracted, ArchiveError> {
-    let (_declared, count) = assert_tar_budget(archive, budget)?;
+    let (_total, count) = assert_tar_budget(archive, budget)?;
+    unpack_tar(File::open(archive)?, target, budget, count)
+}
+
+/// gzip-tar entpacken (`.tar.gz`, `.tgz`) — dieselben Zusagen wie [`extract_tar`].
+///
+/// Die Dekompression ist ein reiner Reader davor: Budget, Containment und die
+/// link-Regeln laufen unverändert über den entpackten Strom. Backend- und
+/// uv-Archive kommen auf Linux/macOS als `.tar.gz`; ohne diesen Schritt würde
+/// der tar-Header über komprimierte Bytes gelesen und das Archiv als kaputt
+/// gemeldet. Zwei Durchläufe wie im Original (`assertTarBudget` prüft vor dem
+/// Entpacken) — der Budget-Check liest dabei seinen eigenen Decoder.
+pub fn extract_tar_gz(
+    archive: &Path,
+    target: &Path,
+    budget: Budget,
+) -> Result<Extracted, ArchiveError> {
+    let (_total, count) = assert_tar_budget_gz(archive, budget)?;
+    unpack_tar(GzDecoder::new(File::open(archive)?), target, budget, count)
+}
+
+fn unpack_tar<R: Read>(
+    reader: R,
+    target: &Path,
+    budget: Budget,
+    count: u64,
+) -> Result<Extracted, ArchiveError> {
     let root = prepare_target(target)?;
 
-    let mut builder = tar::Archive::new(File::open(archive)?);
+    let mut builder = tar::Archive::new(reader);
     builder.set_preserve_permissions(false);
     builder.set_unpack_xattrs(false);
     builder.set_overwrite(true);
@@ -286,7 +317,16 @@ pub fn extract_tar(
 /// die tatsächlich entpackte Größe, weil tar pro Eintrag genau so viele Bytes
 /// schreibt. Zähler statt Liste — konstanter Speicher auch bei vielen Einträgen.
 pub fn assert_tar_budget(archive: &Path, budget: Budget) -> Result<(u64, u64), ArchiveError> {
-    let mut builder = tar::Archive::new(File::open(archive)?);
+    budget_reader(File::open(archive)?, budget)
+}
+
+/// Wie [`assert_tar_budget`], aber für ein gzip-tar-Archiv.
+pub fn assert_tar_budget_gz(archive: &Path, budget: Budget) -> Result<(u64, u64), ArchiveError> {
+    budget_reader(GzDecoder::new(File::open(archive)?), budget)
+}
+
+fn budget_reader<R: Read>(reader: R, budget: Budget) -> Result<(u64, u64), ArchiveError> {
+    let mut builder = tar::Archive::new(reader);
     let mut total: u64 = 0;
     let mut count: u64 = 0;
     for entry in builder.entries().map_err(map_tar)? {
@@ -798,6 +838,43 @@ mod tests {
         let err = extract_tar(&evil, &dir.join("out2"), Budget::default()).unwrap_err();
         assert!(matches!(err, ArchiveError::Escape { .. }), "{:?}", err);
         assert!(!dir.join("evil.txt").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tar_gz_wird_entpackt() {
+        let dir = temp_dir("targz");
+        let tar_bytes = build_tar(&[("pkg/llama-server", b"binary"), ("pkg/readme.txt", b"hi")]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        let gz = encoder.finish().unwrap();
+        let path = dir.join("pkg.tar.gz");
+        fs::write(&path, &gz).unwrap();
+
+        let out = dir.join("out");
+        let result = extract(&path, &out, Budget::default()).expect("gzip-tar entpacken");
+        assert_eq!(result.entries, 2);
+        assert_eq!(result.bytes, b"binary".len() as u64 + 2);
+        assert_eq!(fs::read(out.join("pkg/llama-server")).unwrap(), b"binary");
+
+        // Budget gilt auch für den entpackten Strom.
+        let (total, count) = assert_tar_budget_gz(&path, Budget::default()).unwrap();
+        assert_eq!((total, count), (result.bytes, 2));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tgz_wird_wie_tar_gz_behandelt() {
+        let dir = temp_dir("tgz");
+        let tar_bytes = build_tar(&[("uv", b"#!bin")]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        let path = dir.join("uv.tgz");
+        fs::write(&path, encoder.finish().unwrap()).unwrap();
+
+        let out = dir.join("out");
+        extract(&path, &out, Budget::default()).expect("tgz entpacken");
+        assert!(out.join("uv").is_file());
         fs::remove_dir_all(&dir).ok();
     }
 
