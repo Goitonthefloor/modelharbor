@@ -304,6 +304,7 @@ function fitBadge(fit) {
 
 /** Backend, das für dieses Modell startet — gleiche Regel wie im Main (ui/model-backend.js). */
 function backendDesc(m) {
+  if (m?.modelSettings?.engine === 'slender') return { kind: 'slender', missing: !state.settings?.slenderRoot };
   const installed = (state.backends && state.backends.installed) || [];
   // Gewähltes Backend (Server-Tab) schlägt die Hardware-Empfehlung — sonst würden
   // Badges etwas anderes anzeigen als der Start tatsächlich verwendet.
@@ -315,6 +316,7 @@ function backendDesc(m) {
 
 /** Anzeigetext "Engine · Backend", z. B. `llama.cpp · Vulkan` oder `ONNX Runtime`. */
 function backendText(desc) {
+  if (desc.kind === 'slender') return desc.missing ? `SlenderEngine · ${t('backend.missing')}` : 'SlenderEngine';
   const engine = desc.kind === 'onnx' ? t('backend.onnx') : t('backend.llama');
   if (desc.missing) return `${engine} · ${t('backend.missing')}`;
   return desc.kind === 'llama' && desc.backendShort ? `${engine} · ${desc.backendShort}` : engine;
@@ -322,6 +324,7 @@ function backendText(desc) {
 
 /** Badge: Engine + Backend-Kurzname, bei fehlendem Backend in Warnfarbe. */
 function backendBadgeHtml(desc) {
+  if (desc.kind === 'slender') return `<span class="badge ${desc.missing ? 'badge-big' : 'badge-backend'}">${esc(backendText(desc))}</span>`;
   const cls = desc.missing ? 'badge-big' : (desc.kind === 'onnx' ? 'badge-onnx' : 'badge-backend');
   const key = desc.missing ? 'backend.titleMissing' : (desc.kind === 'onnx' ? 'backend.titleOnnx' : 'backend.titleLlama');
   const vars = { backend: desc.backendLabel || '', engine: desc.kind === 'onnx' ? t('backend.onnx') : t('backend.llama') };
@@ -330,6 +333,7 @@ function backendBadgeHtml(desc) {
 
 /** Badge für das laufende Backend (ID aus server:start). */
 function runningBackendBadge(backendId) {
+  if (backendId === 'slender') return backendBadgeHtml({ kind: 'slender' });
   const installed = (state.backends && state.backends.installed) || [];
   const manifest = installed.find((b) => b.id === backendId);
   const isOnnx = backendId === 'onnx';
@@ -360,6 +364,7 @@ function activeBackend() {
 
   const srvId = state.server && state.server.running ? state.server.backend : null;
   if (srvId) {
+    if (srvId === 'slender') return { id: srvId, label: 'SlenderEngine', state: 'running', installed: true };
     const m = byId(srvId);
     return { id: srvId, label: naming(srvId, m), state: 'running', installed: present(srvId, m) };
   }
@@ -803,6 +808,7 @@ async function runCompletion() {
   let reasoning = '';
   let usage = null;
   let lastRender = 0;
+  let tRequestStart = 0; // performance.now() direkt vor dem fetch (Prefill-Start)
   let tFirstToken = 0; // performance.now() beim ersten Delta
   let tLastToken = 0;  // performance.now() beim letzten Delta
   const paint = (force) => {
@@ -828,6 +834,7 @@ async function runCompletion() {
     if (s.frequencyPenalty !== undefined) payload.frequency_penalty = s.frequencyPenalty;
     if (s.seed !== undefined) payload.seed = s.seed;
 
+    tRequestStart = performance.now();
     const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -875,14 +882,20 @@ async function runCompletion() {
     body.innerHTML = (reasoning ? reasoningBlock(reasoning) : '') + renderMarkdown(full);
     if (usage) {
       const n = usage.completion_tokens || 0;
+      const prompt = usage.prompt_tokens || 0;
       const genMs = tFirstToken && tLastToken > tFirstToken ? tLastToken - tFirstToken : 0;
       const tps = tokensPerSecond(n, genMs);
       const tpsText = tps ? ` · ${tps.toFixed(1)} tok/s` : '';
       $('#token-info').textContent = t('chat.tokenInfo', {
-        prompt: usage.prompt_tokens || 0,
+        prompt: prompt,
         completion: n,
         tps: tpsText,
       });
+      // Prefill-/Decode-Durchsatz für den Server-Token-Counter messen.
+      const prefillMs = tRequestStart && tFirstToken && tFirstToken > tRequestStart ? tFirstToken - tRequestStart : 0;
+      const prefillTps = prefillMs >= 250 && prompt > 0 ? prompt / (prefillMs / 1000) : 0;
+      state.server.lastStats = { prompt, completion: n, prefillTps, decodeTps: tps };
+      renderServerTokens();
     }
     addMsgActions(el, full);
   } catch (e) {
@@ -954,6 +967,9 @@ async function loadModel(model, { presetOverride, stay } = {}) {
     renderChatState();
     renderPresetSelect();
     toast(t('toast.ready', { file: basename(model.path) }), 'ok');
+    // Adapter geladen, aber Skalierung nicht gesetzt: sichtbar warnen statt still
+    // mit Skalierung 1.0 weiterzulaufen.
+    if (res.loraWarning) toast(t('ms.loraScaleFailed'), 'error', 8000);
     if (stay) {
       // Vom Server-Tab gestartet: dort bleiben und die Ansicht auffrischen.
       await refreshServerConfig();
@@ -1196,14 +1212,16 @@ function renderLocal() {
       <div class="row-main">
         <div class="row-title">${esc(m.repo)} ${backendBadgeHtml(backendDesc(m))}${m.external ? ` <span class="badge badge-neutral" title="${esc(t('models.externalTitle'))}">${esc(t('models.externalBadge'))}</span>` : ''}${m.settingsSummary ? ` <span class="badge badge-custom" title="${esc(t('ms.badgeTitle', { summary: m.settingsSummary }))}">${esc(t('ms.custom'))}</span>` : ''}</div>
         <div class="row-sub">${esc(m.file)} · ${esc(m.sizeLabel)}${m.quant ? ' · ' + esc(m.quant) : ''}${m.settingsSummary ? ' · ' + esc(m.settingsSummary) : ''}${m.external && m.sourceDir ? ' · ' + esc(t('models.fromFolder', { dir: m.sourceDir })) : ''}</div>
-        <div class="fit-note" style="margin-top:4px">${esc(fitDetail(m.fit))}</div>
+        <div class="fit-note">${esc(fitDetail(m.fit))}</div>
       </div>
       <div class="row-actions">
         ${fitBadge(m.fit)}
         <button class="btn btn-primary btn-sm" data-act="load-local" data-id="${esc(m.id)}">${esc(t('models.load'))}</button>
         <button class="btn btn-ghost btn-sm" data-act="model-settings" data-id="${esc(m.id)}" title="${esc(t('ms.title'))}" aria-label="${esc(t('ms.title'))}">⚙</button>
+        <details class="local-tools"><summary class="btn btn-ghost btn-sm" aria-label="${esc(t('models.more'))}">•••</summary><div>
         <button class="btn btn-ghost btn-sm" data-act="reveal" data-path="${esc(m.path)}" title="${esc(t('models.revealTitle'))}">${esc(t('models.folder'))}</button>
         ${m.external ? '' : `<button class="btn btn-danger-ghost btn-sm" data-act="delete-local" data-id="${esc(m.id)}">${esc(t('common.delete'))}</button>`}
+        </div></details>
       </div>
     </div>`).join('');
 }
@@ -1236,6 +1254,8 @@ const MS_NUM_FIELDS = [
   { key: 'threads', label: 'ms.threads', min: 1, max: 256, step: 1, adv: true },
   { key: 'ropeFreqBase', label: 'ms.ropeFreqBase', min: 0, max: 10000000, step: 1000, adv: true },
   { key: 'ropeFreqScale', label: 'ms.ropeFreqScale', min: 0, max: 128, step: 0.125, adv: true },
+  // MoE-Modelle mit wenig VRAM: die ersten N Experten-Layer im RAM lassen (--n-cpu-moe).
+  { key: 'nCpuMoe', label: 'ms.nCpuMoe', hint: 'ms.nCpuMoeHint', min: 0, max: 999, step: 1, adv: true },
 ];
 const MS_BOOL_FIELDS = [
   { key: 'mlock', label: 'ms.mlock', adv: true },
@@ -1244,12 +1264,79 @@ const MS_BOOL_FIELDS = [
 
 let msModel = null;
 let msSchema = null;
+// LoRA-Adapter des Modells: aktuelle Dialog-Liste und der gespeicherte Stand.
+// Nur eine Abweichung wird gespeichert — sonst entsteht bei jedem Speichern
+// ein Override ohne Inhalt.
+let msLora = [];
+let msLoraStored = [];
+
+/** Obergrenze für Adapter (Schema des Backends, sonst dieselbe Zahl). */
+function msLoraMax() {
+  const lim = msSchema && msSchema.lora && msSchema.lora.max;
+  return Number.isFinite(lim) ? lim : 8;
+}
+
+function msLoraScaleRange() {
+  const r = (msSchema && msSchema.lora && msSchema.lora.scale) || [0, 8];
+  return Array.isArray(r) && r.length === 2 ? r : [0, 8];
+}
+
+function msLoraRow(a, i) {
+  const [min, max] = msLoraScaleRange();
+  return `<div class="ms-row ms-lora-row">
+      <span class="ms-lora-label"><span class="ms-lora-name">${esc(basename(a.path))}</span><span class="ms-lora-path" title="${esc(a.path)}">${esc(a.path)}</span></span>
+      <input type="number" class="num-input" data-lora-scale="${i}" min="${min}" max="${max}" step="0.05"
+        value="${esc(a.scale)}" aria-label="${esc(t('ms.loraScale'))}" title="${esc(t('ms.loraScaleHint'))}">
+      <button type="button" class="btn btn-ghost ms-lora-remove" data-lora-remove="${i}"
+        aria-label="${esc(t('ms.loraRemove'))}" title="${esc(t('ms.loraRemove'))}">✕</button>
+    </div>`;
+}
+
+/** Zeichnet nur die Adapter-Liste neu — der Container bleibt, Listener bleiben. */
+function renderLoraList() {
+  const box = $('#ms-lora-list');
+  if (!box) return;
+  box.innerHTML = msLora.length
+    ? msLora.map(msLoraRow).join('')
+    : `<p class="ms-section-hint">${esc(t('ms.loraEmpty'))}</p>`;
+  const add = $('#ms-lora-add');
+  if (add) add.disabled = msLora.length >= msLoraMax();
+}
+
+function onLoraInput(e) {
+  const idx = e.target && e.target.dataset ? e.target.dataset.loraScale : undefined;
+  if (idx === undefined) return;
+  const n = Number(e.target.value);
+  if (Number.isFinite(n) && msLora[Number(idx)]) msLora[Number(idx)].scale = n;
+}
+
+function onLoraClick(e) {
+  const btn = e.target.closest ? e.target.closest('[data-lora-remove]') : null;
+  if (!btn) return;
+  const idx = Number(btn.dataset.loraRemove);
+  if (Number.isInteger(idx)) msLora.splice(idx, 1);
+  renderLoraList();
+}
+
+async function addLoraAdapter() {
+  const max = msLoraMax();
+  if (msLora.length >= max) { toast(t('ms.loraMax', { max }), 'error', 5000); return; }
+  try {
+    const res = await bridge.modelSettings.pickLora();
+    if (!res || res.canceled) return;
+    if (!msLora.some((a) => a.path === res.path)) msLora.push({ path: res.path, scale: 1 });
+    renderLoraList();
+  } catch (err) { toast(err.message, 'error', 8000); }
+}
 
 /** Nur ausgefüllte Felder werden zu Overrides — leere Felder = Standard. */
 function collectMsPatch() {
   const patch = {};
+  const slender = $('#ms-engine')?.value === 'slender';
+  if (slender) patch.engine = 'slender';
   for (const el of $$('#ms-fields [data-ms]')) {
     const key = el.dataset.ms;
+    if (slender && key !== 'ctx') continue;
     if (el.type === 'checkbox') { if (el.checked) patch[key] = true; continue; }
     const raw = el.value;
     if (raw === '' || raw === null || raw === undefined) continue;
@@ -1259,6 +1346,7 @@ function collectMsPatch() {
     const n = Number(raw);
     if (Number.isFinite(n)) patch[key] = n;
   }
+  if (msLora.length || msLoraStored.length) patch.loraAdapters = msLora;
   return patch;
 }
 
@@ -1266,6 +1354,11 @@ function updateMsPreview() {
   const kv = window.KVCACHE;
   if (!kv || !msModel) return;
   const patch = collectMsPatch();
+  const slender = patch.engine === 'slender';
+  for (const el of $$('#ms-fields [data-llama], #ms-kv')) el.hidden = slender;
+  const setup = $('#ms-slender');
+  if (setup) setup.hidden = !slender;
+  $('#ms-save').disabled = slender && !state.settings?.slenderRoot;
   const k = patch.cacheTypeK || kv.DEFAULT_CACHE;
   const v = patch.cacheTypeV || kv.DEFAULT_CACHE;
   const baseCtx = msModel.fitCtx || state.settings?.ctx || 8192;
@@ -1285,6 +1378,11 @@ function updateMsPreview() {
 function renderModelSettings(info) {
   const kv = window.KVCACHE;
   const stored = (info && info.stored) || {};
+  // Adapter-Liste in den Dialog-Zustand übernehmen (Kopie: Abbrechen darf
+  // den gespeicherten Stand nicht verändern).
+  msLora = Array.isArray(stored.loraAdapters)
+    ? stored.loraAdapters.map((a) => ({ path: a.path, scale: a.scale })) : [];
+  msLoraStored = msLora.map((a) => ({ path: a.path, scale: a.scale }));
   const types = (msSchema && msSchema.cacheTypes) || kv.CACHE_TYPES;
   const installedBackends = (state.backends && state.backends.installed) || [];
   // Nur llama.cpp-Backends wählbar (ONNX-Modelle laufen immer über ONNX).
@@ -1320,13 +1418,28 @@ function renderModelSettings(info) {
 
   $('#ms-fields').innerHTML = `
     ${msModel.isOnnx ? '' : `<div class="ms-row">
+      <label for="ms-engine">${esc(t('ms.engineLabel'))}</label>
+      <select id="ms-engine"><option value="llama">llama.cpp</option><option value="slender"${stored.engine === 'slender' ? ' selected' : ''}>SlenderEngine</option></select>
+    </div>
+    <div id="ms-slender" hidden>
+      <p class="ms-section-hint">${esc(t('ms.localEngine'))}</p>
+      <div class="ms-row"><span id="ms-root">${esc(state.settings?.slenderRoot || t('ms.noRoot'))}</span>
+      <button type="button" class="btn btn-ghost btn-sm" id="ms-pick">${esc(t('ms.pickRoot'))}</button></div>
+    </div>
+    <div class="ms-row" data-llama>
       <label for="ms-backend">${esc(t('ms.backend'))}<span>${esc(t('ms.backendHint'))}</span></label>
       <select id="ms-backend" data-ms="backend">
         <option value=""${!stored.backend ? ' selected' : ''}>${esc(t('ms.backendAuto'))}</option>
         ${backendOptions(stored.backend)}
       </select>
     </div>`}
-    <div class="ms-section">${esc(t('ms.cacheSection'))}</div>
+    ${MS_NUM_FIELDS.filter((f) => f.key === 'ctx').map(num).join('')}
+    ${msModel.isOnnx ? '' : `<section class="ms-adapters">
+      <div class="ms-row"><strong>${esc(t('ms.loraSection'))}</strong>
+      <button type="button" class="btn btn-ghost btn-sm ms-lora-add" id="ms-lora-add">+ ${esc(t('ms.loraAdd'))}</button></div>
+      <p class="ms-section-hint">${esc(t('ms.loraHint'))}</p>
+      <div id="ms-lora-list"></div></section>`}
+    <details data-llama open><summary>${esc(t('ms.cacheSection'))}</summary>
     <p class="ms-section-hint">${esc(t('ms.cacheHint'))}</p>
     <div class="ms-row">
       <label for="ms-cacheTypeK">${esc(t('ms.cacheK'))}</label>
@@ -1344,15 +1457,38 @@ function renderModelSettings(info) {
         <option value="off"${faVal === 'off' ? ' selected' : ''}>${esc(t('ms.off'))}</option>
       </select>
     </div>
-    ${MS_NUM_FIELDS.filter((f) => !f.adv).map(num).join('')}
-    <div class="ms-section">${esc(t('ms.advanced'))}</div>
+    ${MS_NUM_FIELDS.filter((f) => !f.adv && f.key !== 'ctx').map(num).join('')}
+    </details>
+    <details data-llama><summary>${esc(t('ms.advanced'))}</summary>
     ${MS_NUM_FIELDS.filter((f) => f.adv).map(num).join('')}
-    ${MS_BOOL_FIELDS.map(bool).join('')}`;
+    ${MS_BOOL_FIELDS.map(bool).join('')}
+    </details>`;
+
+  $('#ms-fields').scrollTop = 0;
+  $('#ms-engine')?.addEventListener('change', updateMsPreview);
+  $('#ms-pick')?.addEventListener('click', async () => {
+    try {
+      const root = await bridge.dialog.pickSlenderRoot();
+      if (!root) return;
+      state.settings.slenderRoot = root;
+      $('#ms-root').textContent = root;
+      updateMsPreview();
+    } catch (err) { $('#ms-root').textContent = err.message; }
+  });
 
   for (const el of $$('#ms-fields [data-ms]')) {
     el.addEventListener('input', updateMsPreview);
     el.addEventListener('change', updateMsPreview);
   }
+  renderLoraList();
+  const loraBox = $('#ms-lora-list');
+  if (loraBox) {
+    loraBox.addEventListener('input', onLoraInput);
+    loraBox.addEventListener('change', onLoraInput);
+    loraBox.addEventListener('click', onLoraClick);
+  }
+  const loraAdd = $('#ms-lora-add');
+  if (loraAdd) loraAdd.addEventListener('click', addLoraAdapter);
   updateMsPreview();
 }
 
@@ -1372,6 +1508,7 @@ async function saveModelSettings() {
   try {
     const patch = collectMsPatch();
     await bridge.modelSettings.set(msModel.id, patch);
+    msLoraStored = msLora.map((a) => ({ path: a.path, scale: a.scale }));
     const isLoaded = state.server.running && state.server.model === msModel.path;
     toast(t(isLoaded ? 'ms.savedLoaded' : 'ms.saved'), 'ok', 6000);
     $('#model-settings-dialog').close();
@@ -1485,21 +1622,26 @@ function updateServerAccessUi() {
 function renderServerTokens() {
   const tokenDisplay = $('#server-token-counter');
   if (!tokenDisplay) return;
-  
-  if (state.server.processing && state.server.tokensProcessed !== undefined) {
-    const total = state.server.totalTokens || 1;
-    const percent = Math.round((state.server.tokensProcessed / total) * 100);
-    tokenDisplay.innerHTML = `
-      <div class="token-counter">
-        <span class="token-count">${state.server.tokensProcessed.toLocaleString()} / ${total.toLocaleString()}</span>
-        <span class="token-percent">${percent}%</span>
-      </div>
-    `;
-  } else if (state.server.processing) {
-    tokenDisplay.innerHTML = `<span class="token-count">Verarbeite...</span>`;
-  } else {
-    tokenDisplay.innerHTML = '';
+
+  const stats = state.server.lastStats;
+  if (!stats) {
+    tokenDisplay.innerHTML = `<p class="srv-note">${esc(t('server.tokenStatsEmpty'))}</p>`;
+    return;
   }
+
+  const fmt = (v) => (v > 0 ? v.toFixed(1) : '–');
+  const prefill = fmt(stats.prefillTps);
+  const decode = fmt(stats.decodeTps);
+  const prompt = (stats.prompt || 0).toLocaleString();
+  const completion = (stats.completion || 0).toLocaleString();
+
+  tokenDisplay.innerHTML = `
+    <div class="token-counter">
+      <span class="token-count">${esc(t('server.prefillTps'))}: <strong>${esc(prefill)}</strong> tok/s</span>
+      <span class="token-count">${esc(t('server.decodeTps'))}: <strong>${esc(decode)}</strong> tok/s</span>
+    </div>
+    <p class="srv-hint">${esc(prompt)} Prompt-Token · ${esc(completion)} Antwort-Token</p>
+  `;
 }
 
 function renderServerAgents() {
@@ -1702,6 +1844,7 @@ function renderServer() {
 
   renderServerAgents();
   renderServerLogs();
+  renderServerTokens();
   updateServerAccessUi();
 }
 
@@ -2804,3 +2947,30 @@ async function init() {
 }
 
 document.addEventListener('DOMContentLoaded', init);
+
+/* ---------- Theme Toggle ---------- */
+function initTheme() {
+  const saved = localStorage.getItem('theme') || 'light';
+  document.documentElement.setAttribute('data-theme', saved);
+  updateThemeButtons(saved);
+}
+
+function setTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('theme', theme);
+  updateThemeButtons(theme);
+}
+
+function updateThemeButtons(active) {
+  document.querySelectorAll('.theme-btn').forEach(btn => {
+    btn.classList.toggle('is-active', btn.dataset.theme === active);
+  });
+}
+
+// Theme-Toggle Event-Listener
+document.addEventListener('DOMContentLoaded', () => {
+  initTheme();
+  document.querySelectorAll('.theme-btn').forEach(btn => {
+    btn.addEventListener('click', () => setTheme(btn.dataset.theme));
+  });
+});

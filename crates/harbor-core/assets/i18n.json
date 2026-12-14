@@ -767,6 +767,10 @@
     "de": "Ungültige Download-URL",
     "en": "Invalid download URL"
   },
+  "error.invalidEngine": {
+    "de": "Unbekannte Engine „{engine}“. Erlaubt sind: llama, slender.",
+    "en": "Unknown engine \"{engine}\". Allowed values: llama, slender."
+  },
   "error.invalidPath": {
     "de": "Ungültiger Pfad",
     "en": "Invalid path"
@@ -862,6 +866,10 @@
   "error.serverNotFound": {
     "de": "llama-server wurde im entpackten Paket nicht gefunden",
     "en": "llama-server was not found in the extracted package"
+  },
+  "error.slenderRootMissing": {
+    "de": "Kein SlenderEngine-Ordner gewählt. Bitte in den Einstellungen den SlenderEngine-Ordner auswählen.",
+    "en": "No SlenderEngine folder selected. Choose the SlenderEngine directory in settings."
   },
   "error.sourceDuplicate": {
     "de": "Dieser Ordner ist bereits eingetragen.",
@@ -2135,6 +2143,10 @@
     "de": "Keine Treffer für „{q}“.",
     "en": "No matches for “{q}”."
   },
+  "models.more": {
+    "de": "Weitere Aktionen",
+    "en": "More actions"
+  },
   "models.noResults": {
     "de": "Keine Treffer.",
     "en": "No results."
@@ -2287,6 +2299,10 @@
     "de": "Standard",
     "en": "Default"
   },
+  "ms.engineLabel": {
+    "de": "Inferenz-Engine",
+    "en": "Inference engine"
+  },
   "ms.flashAttn": {
     "de": "Flash-Attention",
     "en": "Flash attention"
@@ -2315,6 +2331,10 @@
     "de": "KV-Cache bei {ctx} Tokens: ~{gb} GB · {pct} % von f16",
     "en": "KV cache at {ctx} tokens: ~{gb} GB · {pct} % of f16"
   },
+  "ms.localEngine": {
+    "de": "Nur lokal. Wähle eine vertrauenswürdige SlenderEngine-Installation mit .venv und Build. Der Ordner gilt sofort für alle Modelle.",
+    "en": "Local only. Select a trusted SlenderEngine installation with .venv and build. This folder applies immediately to all models."
+  },
   "ms.loraAdd": {
     "de": "Adapter hinzufügen",
     "en": "Add adapter"
@@ -2324,8 +2344,8 @@
     "en": "No adapters — the model runs unchanged."
   },
   "ms.loraHint": {
-    "de": "Zusätzliche Adapter (.gguf) für dieses Modell. Passen nur zu Modellen, mit denen sie trainiert wurden; gelten beim nächsten Laden.",
-    "en": "Additional adapters (.gguf) for this model. They only match models they were trained for; applied on the next load."
+    "de": "Nur GGUF-Adapter für genau dieses Basismodell verwenden. Bei Qwen müssen auch Version und Modellgröße stimmen.",
+    "en": "Use GGUF adapters trained for this exact base model. For Qwen, match the version and model size too."
   },
   "ms.loraMax": {
     "de": "Mehr als {max} Adapter gehen nicht.",
@@ -2379,6 +2399,10 @@
     "de": "mmap deaktivieren",
     "en": "Disable mmap"
   },
+  "ms.noRoot": {
+    "de": "Installation fehlt",
+    "en": "Installation required"
+  },
   "ms.off": {
     "de": "Aus",
     "en": "Off"
@@ -2386,6 +2410,10 @@
   "ms.on": {
     "de": "An",
     "en": "On"
+  },
+  "ms.pickRoot": {
+    "de": "Ordner wählen",
+    "en": "Choose folder"
   },
   "ms.reset": {
     "de": "Auf Standard zurücksetzen",
@@ -3134,6 +3162,30 @@
   "sidebar.notConfigured": {
     "de": "nicht eingerichtet",
     "en": "not configured"
+  },
+  "slender.dirTitle": {
+    "de": "SlenderEngine-Ordner wählen (mit venv und gebauter Engine)",
+    "en": "Select SlenderEngine folder (with venv and built engine)"
+  },
+  "slender.ggufOnly": {
+    "de": "SlenderEngine läuft nur mit GGUF-Dateien. {path} ist keine .gguf-Datei.",
+    "en": "SlenderEngine only runs GGUF model files. {path} is not a .gguf file."
+  },
+  "slender.invalidRoot": {
+    "de": "Kein gültiger SlenderEngine-Ordner: {path}. Fehlt: {missing}. Erwartet werden server/__main__.py, ein venv (.venv oder venv) und ein gebautes Binary unter build/<preset>/.",
+    "en": "Not a valid SlenderEngine root: {path}. Missing: {missing}. Expected: server/__main__.py, a venv (.venv or venv), and a built binary under build/<preset>/."
+  },
+  "slender.localOnly": {
+    "de": "SlenderEngine läuft nur lokal (127.0.0.1). Host {host} ist im Server-Profil nicht erlaubt.",
+    "en": "SlenderEngine only runs locally (127.0.0.1). Host {host} is not allowed in the server settings."
+  },
+  "slender.startFailed": {
+    "de": "SlenderEngine meldet einen Fehler (Status {state}). {tail}",
+    "en": "SlenderEngine reported an error (state {state}). {tail}"
+  },
+  "slender.unsupported": {
+    "de": "Diese Einstellungen gelten nur für llama.cpp und werden von SlenderEngine nicht unterstützt: {keys}. Bitte zurücksetzen oder die Engine auf llama stellen.",
+    "en": "These settings only apply to llama.cpp and are not supported by SlenderEngine: {keys}. Reset them or switch the engine back to llama."
   },
   "toast.backendInstalled": {
     "de": "Backend installiert: {id}",

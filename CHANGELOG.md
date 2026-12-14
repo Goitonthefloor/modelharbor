@@ -2,6 +2,23 @@
 
 All notable changes to ModelHarbor are documented in this file.
 
+## [2.0.15] - 2026-12-14
+
+### Added — Dark Mode
+
+- **Theme-Umschalter** in der Sidebar (Sonne/Mond-Buttons): Helles und Dunkles Design
+  mit einem Klick wählbar. Die Wahl wird in `localStorage` gespeichert und beim
+  nächsten Start automatisch wiederhergestellt.
+- **Vollständige dunkle Farbpalette**: Hintergrund `#16191d`, Panels `#1e2228`,
+  Teal-Akzent `#2dd4bf`, helle Texte `#e4e7eb`.
+- **CSS-Variablen-System**: Alle Farben laufen über `var(--...)`-Referenzen,
+  das Dark Theme überschreibt nur die Variablen in `:root[data-theme="dark"]`.
+
+### Fixed
+
+- **i18n**: Neue Keys `sidebar.theme`, `sidebar.themeLight`, `sidebar.themeDark`
+  für die Theme-Umschaltung (Deutsch/Englisch).
+
 ## [3.0.0] - in Arbeit (Unreleased)
 
 ### Changed — Rust-Rebuild

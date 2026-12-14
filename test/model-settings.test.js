@@ -178,6 +178,84 @@ test('llamaArgs: PrismML-Backend nutzt --load-mode statt --mlock/--no-mmap', () 
   assert.ok(!reg.includes('--load-mode'), 'reguläres llama.cpp kennt kein --load-mode');
 });
 
+test('normalizeLoraAdapters: Komma fliegt raus, Stärke geklemmt, Liste begrenzt', () => {
+  const out = ms.normalizeLoraAdapters([
+    { path: '  /loras/a.gguf  ', scale: 0.75 },
+    { path: '/loras/komma,im,pfad.gguf' },
+    { path: '' },
+    { nonsense: true },
+    { path: '/loras/b.gguf', scale: 99 },
+    { path: '/loras/c.gguf', scale: -4 },
+  ]);
+  assert.deepEqual(out, [
+    { path: '/loras/a.gguf', scale: 0.75 },
+    { path: '/loras/b.gguf', scale: ms.LORA_SCALE[1] },
+    { path: '/loras/c.gguf', scale: ms.LORA_SCALE[0] },
+  ]);
+
+  // Fehlende/ungültige Stärke = 1.0, Liste hart auf LORA_MAX gekappt
+  const many = Array.from({ length: ms.LORA_MAX + 5 }, (_, i) => ({ path: `/loras/l${i}.gguf` }));
+  const capped = ms.normalizeLoraAdapters(many);
+  assert.equal(capped.length, ms.LORA_MAX);
+  assert.equal(capped[0].scale, 1);
+
+  // Nicht-Array = keine Adapter
+  assert.deepEqual(ms.normalizeLoraAdapters(null), []);
+  assert.deepEqual(ms.normalizeLoraAdapters('a.gguf'), []);
+});
+
+test('llamaArgs: jeder Adapter bekommt ein eigenes --lora, nie --lora-scaled', () => {
+  const r = ms.resolve({
+    model: { loraAdapters: [{ path: 'C:\\models\\lora-a.gguf', scale: 0.5 }, { path: '/loras/b.gguf' }] },
+  });
+  const args = ms.llamaArgs(r);
+  assert.ok(!args.includes('--lora-scaled'), '--lora-scaled zerlegt Windows-Pfade am Doppelpunkt');
+  // Ein Windows-Pfad bleibt EIN Argument (sonst wäre er am ':' zerteilt)
+  assert.ok(args.includes('C:\\models\\lora-a.gguf'));
+  assert.equal(args.filter((a) => a === '--lora').length, 2, 'ein --lora pro Adapter');
+  const first = args.indexOf('--lora');
+  assert.equal(args[first + 1], 'C:\\models\\lora-a.gguf');
+  assert.equal(args[first + 3], '/loras/b.gguf');
+
+  // Ohne Adapter kein Flag
+  assert.ok(!ms.llamaArgs(ms.resolve({})).includes('--lora'));
+});
+
+test('llamaArgs: --n-cpu-moe nur bei echtem Offload (0 = llama.cpp-Default)', () => {
+  const off = ms.llamaArgs(ms.resolve({ model: { nCpuMoe: 0 } }));
+  assert.ok(!off.includes('--n-cpu-moe'), '0 bedeutet aus, kein Flag');
+  const r = ms.resolve({ model: { nCpuMoe: 12 } });
+  const args = ms.llamaArgs(r);
+  assert.equal(args[args.indexOf('--n-cpu-moe') + 1], '12');
+  // geklemmt auf LIMITS.nCpuMoe
+  assert.equal(ms.normalize({ nCpuMoe: 5000 }).nCpuMoe, ms.LIMITS.nCpuMoe[1]);
+});
+
+test('loraScalePayload: vollständige Liste mit argv-Reihenfolge als id', () => {
+  const r = ms.resolve({
+    model: { loraAdapters: [{ path: '/a.gguf', scale: 0.5 }, { path: '/b.gguf', scale: 2 }] },
+  });
+  assert.deepEqual(ms.loraScalePayload(r), [{ id: 0, scale: 0.5 }, { id: 1, scale: 2 }]);
+  assert.equal(ms.loraScalePayload(ms.resolve({})), null);
+});
+
+test('buildArgs: LoRA und MoE-Offload landen in der Kommandozeile', () => {
+  const resolved = ms.resolve({ model: { loraAdapters: [{ path: '/loras/style.gguf', scale: 1 }], nCpuMoe: 8 } });
+  const { args } = buildArgs({
+    serverPath: '/x/llama-server', modelPath: '/models/m.gguf', presetId: 'balanced',
+    overrides: {}, ctx: 8192, gpuLayers: 999, threads: 4, port: 9931, hw: null, resolved,
+  });
+  assert.ok(args.includes('--lora') && args.includes('/loras/style.gguf'));
+  assert.equal(args[args.indexOf('--n-cpu-moe') + 1], '8');
+});
+
+test('summary: nennt LoRA-Anzahl und MoE-Offload', () => {
+  const r = ms.resolve({ model: { loraAdapters: [{ path: '/a.gguf' }], nCpuMoe: 6 } });
+  const s = ms.summary(r);
+  assert.ok(s.includes('LoRA 1'), s);
+  assert.ok(s.includes('MoE 6'), s);
+});
+
 test('normalize/resolve: Backend-Override je Modell wird gespeichert und aufgeloest', () => {
   const clean = ms.normalize({ ctx: 16384, backend: 'win-prism-vulkan' });
   assert.equal(clean.backend, 'win-prism-vulkan');
@@ -349,4 +427,53 @@ test('F3: RoPE-Frequenzen behalten ihre Nachkommastellen', () => {
   assert.equal(out.ropeFreqBase, 1000000.5, 'kein Rundungsverlust');
   assert.equal(out.ropeFreqScale, 0.25);
   assert.equal(ms.resolve({ model: out }).ropeFreqBase, 1000000.5);
+});
+
+/* --------------------------- LoRA-Skalierung (Laufzeit-API) --------------------------- */
+
+test('applyLoraScales: setzt die Stärke per POST /lora-adapters', async (t) => {
+  const http = require('http');
+  const { applyLoraScales } = require('../electron/server.js');
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, body, auth: req.headers.authorization || '' });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  const out = await applyLoraScales(port, 'key-123', [{ id: 0, scale: 0.5 }]);
+  assert.deepEqual(out, { ok: true, skipped: false });
+  assert.equal(seen.length, 1, 'genau ein Request');
+  assert.equal(seen[0].method, 'POST');
+  assert.equal(seen[0].url, '/lora-adapters');
+  assert.deepEqual(JSON.parse(seen[0].body), [{ id: 0, scale: 0.5 }]);
+  assert.equal(seen[0].auth, 'Bearer key-123', 'Key nur als Header, nie in der URL');
+});
+
+test('applyLoraScales: Fehler wird gemeldet (Aufrufer warnt statt abzubrechen)', async (t) => {
+  const http = require('http');
+  const { applyLoraScales } = require('../electron/server.js');
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => { res.writeHead(500); res.end('nope'); });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  await assert.rejects(() => applyLoraScales(port, '', [{ id: 0, scale: 1 }]), /500/);
+});
+
+test('applyLoraScales: ohne Adapter kein Request (skipped)', async () => {
+  const { applyLoraScales } = require('../electron/server.js');
+  // Port 1 ist sicher zu — ein Request würde werfen statt still zu überspringen.
+  assert.deepEqual(await applyLoraScales(1, '', []), { ok: true, skipped: true });
+  assert.deepEqual(await applyLoraScales(1, '', null), { ok: true, skipped: true });
 });

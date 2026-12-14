@@ -24,9 +24,14 @@ const LIMITS = {
   threads: [1, 256],
   ropeFreqBase: [0, 10000000],
   ropeFreqScale: [0, 128],
+  // MoE-Experten-Offload: 0 = aus (llama.cpp-Default), >0 = erste N Layer auf die CPU.
+  nCpuMoe: [0, 999],
 };
 const BOOL_KEYS = ['flashAttn', 'mlock', 'noMmap'];
 const NUM_KEYS = Object.keys(LIMITS);
+/** LoRA: llama.cpp laedt mehrere Adapter ueber --lora-scaled FNAME:SCALE,... */
+const LORA_MAX = 8;
+const LORA_SCALE = [0, 8];
 /** Diese Werte dürfen Nachkommastellen haben (RoPE-Skalierung ist oft 0.5/0.25). */
 const FLOAT_KEYS = ['ropeFreqBase', 'ropeFreqScale'];
 const CACHE_KEYS = ['cacheTypeK', 'cacheTypeV'];
@@ -34,7 +39,13 @@ const CACHE_KEYS = ['cacheTypeK', 'cacheTypeV'];
 // Backend-ID (z.B. 'win-prism-vulkan'). Nur als String gespeichert, nicht validiert —
 // die Gültigkeit prüft der Aufrufer gegen die installierten Backends.
 const BACKEND_KEYS = ['backend'];
-const ALL_KEYS = [...NUM_KEYS, ...BOOL_KEYS, ...CACHE_KEYS, ...BACKEND_KEYS];
+// Engine je Modell: 'llama' (llama.cpp, Standard) oder 'slender' (SlenderEngine).
+// Nur diese beiden Werte sind erlaubt — ein Tippfehler darf nicht still zur
+// llama.cpp-Engine zurückfallen, deshalb prüft der Aufrufer (IPC) streng.
+const ENGINES = ['llama', 'slender'];
+const DEFAULT_ENGINE = 'llama';
+const ENGINE_KEYS = ['engine'];
+const ALL_KEYS = [...NUM_KEYS, ...BOOL_KEYS, ...CACHE_KEYS, ...BACKEND_KEYS, ...ENGINE_KEYS];
 
 /**
  * Stabiler Schlüssel je Modell: die Modell-ID ohne Zusatzordner-Präfix.
@@ -70,6 +81,26 @@ function parseBool(value) {
 }
 
 /**
+ * LoRA-Adapter-Liste validieren. llama.cpp nimmt `--lora-scaled FNAME:SCALE,...`
+ * — ein Komma im Pfad wuerde die Liste zerlegen, solche Eintraege fliegen raus.
+ * Fehlende Skalierung = 1.0, Werte ausserhalb 0..8 werden geklemmt.
+ */
+function normalizeLoraAdapters(value) {
+  const out = [];
+  if (!Array.isArray(value)) return out;
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue;
+    const p = String(entry.path === undefined || entry.path === null ? '' : entry.path).trim();
+    if (!p || p.includes(',')) continue;
+    const n = Number(entry.scale);
+    const scale = Number.isFinite(n) ? Math.min(LORA_SCALE[1], Math.max(LORA_SCALE[0], n)) : 1;
+    out.push({ path: p, scale });
+    if (out.length >= LORA_MAX) break;
+  }
+  return out;
+}
+
+/**
  * Validiert einen Override-Satz. Unbekannte Schlüssel fliegen raus, Zahlen werden
  * geklemmt, Cache-Typen gegen die Whitelist geprüft, leere Werte entfernt.
  * `ubatchSize` darf nicht größer als `batchSize` sein.
@@ -96,6 +127,15 @@ function normalize(patch) {
   if (patch.backend !== undefined && patch.backend !== null && String(patch.backend).trim() !== '') {
     out.backend = String(patch.backend).trim();
   }
+  // Engine: nur bekannte IDs. Unbekannte Werte fliegen hier raus (Lesen einer
+  // Datei darf nie werfen); der IPC-Pfad lehnt sie zusätzlich explizit ab.
+  if (patch.engine !== undefined && patch.engine !== null && String(patch.engine).trim() !== '') {
+    const e = String(patch.engine).trim().toLowerCase();
+    if (ENGINES.includes(e)) out.engine = e;
+  }
+  // LoRA-Adapter: Array explizit gesetzt (auch leer) = Override; so laesst sich
+  // eine gespeicherte Liste gezielt wieder leeren.
+  if (Array.isArray(patch.loraAdapters)) out.loraAdapters = normalizeLoraAdapters(patch.loraAdapters);
   if (out.batchSize !== undefined && out.ubatchSize !== undefined && out.ubatchSize > out.batchSize) {
     out.ubatchSize = out.batchSize;
   }
@@ -145,9 +185,16 @@ function resolve({ global = {}, model = {}, call = {} } = {}) {
     noMmap: pick('noMmap', false),
     ropeFreqBase: pick('ropeFreqBase', null),
     ropeFreqScale: pick('ropeFreqScale', null),
+    // MoE-Experten-Offload (--n-cpu-moe); 0/absent = llama.cpp-Default.
+    nCpuMoe: pick('nCpuMoe', null),
+    // LoRA-Adapter des Modells (--lora-scaled); leere Liste = keine Adapter.
+    loraAdapters: pick('loraAdapters', []),
     // Backend-Override je Modell (null = keins; sonst 'auto' oder Backend-ID).
     // Explicit call > model > global — wirkt nur auf die Backend-Auswahl.
     backend: pick('backend', null),
+    // Engine: 'llama' (Standard) oder 'slender'. Entscheidet, welcher Prozess
+    // gestartet wird; 'slender' ignoriert die Backend-Auswahl vollständig.
+    engine: pick('engine', DEFAULT_ENGINE),
     notes,
     customized: Object.keys(m).length > 0,
   };
@@ -175,18 +222,43 @@ function llamaArgs(r, opts = {}) {
   }
   if (r.ropeFreqBase !== null && r.ropeFreqBase !== undefined) args.push('--rope-freq-base', String(r.ropeFreqBase));
   if (r.ropeFreqScale !== null && r.ropeFreqScale !== undefined) args.push('--rope-freq-scale', String(r.ropeFreqScale));
+  // LoRA-Adapter: je Adapter ein eigenes --lora-Flag (llama.cpp haengt an die
+  // Liste an). Bewusst NICHT --lora-scaled: dessen Parser zerlegt FNAME:SCALE
+  // am ':' und verlangt genau zwei Teile — ein Windows-Pfad (C:\...) hat schon
+  // eins, der Server startet dann gar nicht. Die Skalierung setzt stattdessen
+  // POST /lora-adapters nach dem Health-Check (loraScalePayload).
+  const loras = Array.isArray(r.loraAdapters) ? r.loraAdapters : [];
+  for (const a of loras) args.push('--lora', a.path);
+  // MoE-Experten-Offload: erste N Layer auf die CPU (RAM statt VRAM).
+  if (r.nCpuMoe !== null && r.nCpuMoe !== undefined && r.nCpuMoe > 0) {
+    args.push('--n-cpu-moe', String(r.nCpuMoe));
+  }
   return args;
+}
+
+/**
+ * Skalierung der Adapter für `POST /lora-adapters`: `[{ id, scale }]`.
+ * llama-server setzt alle Adapter auf 0, deren ID im Body fehlt — deshalb
+ * immer die vollständige Liste in argv-Reihenfolge. Ohne Adapter: null.
+ */
+function loraScalePayload(r) {
+  const loras = Array.isArray(r.loraAdapters) ? r.loraAdapters : [];
+  if (!loras.length) return null;
+  return loras.map((a, i) => ({ id: i, scale: a.scale }));
 }
 
 /** Kurzfassung fürs UI/Badge, z. B. „K q4_0 · V q8_0 · FA“. */
 function summary(r) {
   const bits = [];
+  if (r.engine === 'slender') bits.push('Slender');
   if (r.cacheTypeK !== DEFAULT_CACHE) bits.push(`K ${r.cacheTypeK}`);
   if (r.cacheTypeV !== DEFAULT_CACHE) bits.push(`V ${r.cacheTypeV}`);
   if (r.flashAttn === true) bits.push('FA');
   if (r.flashAttn === false) bits.push('FA off');
   if (r.ctx) bits.push(`ctx ${r.ctx}`);
   if (r.gpuLayers !== null && r.gpuLayers !== undefined && r.gpuLayers !== 999) bits.push(`ngl ${r.gpuLayers}`);
+  if (Array.isArray(r.loraAdapters) && r.loraAdapters.length) bits.push(`LoRA ${r.loraAdapters.length}`);
+  if (r.nCpuMoe) bits.push(`MoE ${r.nCpuMoe}`);
   return bits.join(' · ');
 }
 
@@ -215,6 +287,9 @@ async function writeStore(file, data) {
 
 module.exports = {
   CACHE_TYPES, CACHE_BYTES, DEFAULT_CACHE, LIMITS, ALL_KEYS,
-  isQuantized, modelKey, parseBool, normalize, resolve, kvFactor, llamaArgs, summary,
+  ENGINES, DEFAULT_ENGINE,
+  isQuantized, modelKey, parseBool, normalize, normalizeLoraAdapters,
+  resolve, kvFactor, llamaArgs, loraScalePayload, summary,
+  LORA_MAX, LORA_SCALE,
   readStore, writeStore,
 };

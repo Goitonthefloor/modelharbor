@@ -33,6 +33,8 @@ pub struct Limits {
     pub threads: (f64, f64),
     pub rope_freq_base: (f64, f64),
     pub rope_freq_scale: (f64, f64),
+    /// MoE expert offload: 0 = llama.cpp default, >0 = first N layers on the CPU.
+    pub n_cpu_moe: (f64, f64),
 }
 
 pub const LIMITS: Limits = Limits {
@@ -43,10 +45,71 @@ pub const LIMITS: Limits = Limits {
     threads: (1.0, 256.0),
     rope_freq_base: (0.0, 10_000_000.0),
     rope_freq_scale: (0.0, 128.0),
+    n_cpu_moe: (0.0, 999.0),
 };
+
+/// Adapters are passed as one `--lora` flag per file, so the limit is a count.
+pub const LORA_MAX: usize = 8;
+/// Strength range for adapters, clamped like every other override.
+pub const LORA_SCALE: (f64, f64) = (0.0, 8.0);
 
 const BOOL_KEYS: [&str; 3] = ["flashAttn", "mlock", "noMmap"];
 const CACHE_KEYS: [&str; 2] = ["cacheTypeK", "cacheTypeV"];
+
+/// One LoRA adapter file plus its strength.
+///
+/// `scale` is serialised without a trailing `.0` for integral values, so the
+/// stored JSON matches `JSON.stringify` (`1`, not `1.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraAdapter {
+    pub path: String,
+    #[serde(serialize_with = "ser_scale")]
+    pub scale: f64,
+}
+
+fn ser_scale<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < 9.007e15 {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
+}
+
+/// Validates an adapter list from the renderer or the stored file.
+///
+/// A comma would split llama.cpp's adapter list, so such paths are dropped —
+/// the flags are built as one `--lora <path>` per entry and must stay
+/// unambiguous. A missing or non-finite strength means 1.0. Non-string paths
+/// are dropped — the renderer only ever sends strings.
+pub fn normalize_lora_adapters(value: &Value) -> Vec<LoraAdapter> {
+    let mut out = Vec::new();
+    let Value::Array(items) = value else {
+        return out;
+    };
+    for entry in items {
+        let Value::Object(map) = entry else { continue };
+        let path = match entry.get("path") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(other) if !other.is_null() => match other.as_str() {
+                Some(s) => s.trim().to_string(),
+                None => continue,
+            },
+            _ => String::new(),
+        };
+        if path.is_empty() || path.contains(',') {
+            continue;
+        }
+        let scale = match map.get("scale").and_then(to_number) {
+            Some(n) if n.is_finite() => n.clamp(LORA_SCALE.0, LORA_SCALE.1),
+            _ => 1.0,
+        };
+        out.push(LoraAdapter { path, scale });
+        if out.len() >= LORA_MAX {
+            break;
+        }
+    }
+    out
+}
 
 /// One model's overrides. Every field is optional: `None` = no override.
 ///
@@ -83,6 +146,12 @@ pub struct Overrides {
     /// here — the caller checks it against the installed backends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// First N MoE expert layers on the CPU (`--n-cpu-moe`); `None`/0 = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_cpu_moe: Option<i64>,
+    /// LoRA adapters for this model. `None` = no override, `Some(vec![])` = explicitly none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_adapters: Option<Vec<LoraAdapter>>,
 }
 
 impl Overrides {
@@ -107,6 +176,8 @@ pub struct Resolved {
     pub rope_freq_base: Option<f64>,
     pub rope_freq_scale: Option<f64>,
     pub backend: Option<String>,
+    pub n_cpu_moe: Option<i64>,
+    pub lora_adapters: Vec<LoraAdapter>,
     pub notes: Vec<String>,
     pub customized: bool,
 }
@@ -285,6 +356,17 @@ pub fn normalize(patch: &Value) -> Overrides {
         }
     }
 
+    // MoE expert offload; 0 is a valid value (llama.cpp default) but never an
+    // empty override — it is stored and resolved like any other number.
+    set_num(&mut out.n_cpu_moe, "nCpuMoe", LIMITS.n_cpu_moe, true);
+
+    // Adapters replace the whole list (no merge): an empty array means "none".
+    if let Some(v) = get("loraAdapters") {
+        if !is_unset(Some(v)) {
+            out.lora_adapters = Some(normalize_lora_adapters(v));
+        }
+    }
+
     if let (Some(batch), Some(ubatch)) = (out.batch_size, out.ubatch_size) {
         if ubatch > batch {
             out.ubatch_size = Some(batch);
@@ -355,6 +437,8 @@ pub fn resolve(global: &Value, model: &Value, call: &Value) -> Resolved {
         rope_freq_base: pick_opt!(rope_freq_base),
         rope_freq_scale: pick_opt!(rope_freq_scale),
         backend: pick_opt!(backend),
+        n_cpu_moe: pick_opt!(n_cpu_moe),
+        lora_adapters: pick!(lora_adapters, Vec::new()),
         notes,
         customized: !m.is_empty(),
     }
@@ -430,7 +514,49 @@ pub fn llama_args(r: &Resolved, opts: LlamaArgsOptions) -> Vec<String> {
         push("--rope-freq-scale");
         push(&scale.to_string());
     }
+    // One `--lora <path>` per adapter. Deliberately NOT `--lora-scaled`: its
+    // parser splits `FNAME:SCALE` at the colon and demands exactly two parts,
+    // so a Windows path (`C:\...`) breaks the server start. The strength is
+    // applied afterwards via `POST /lora-adapters` ([`lora_scale_payload`]).
+    for adapter in &r.lora_adapters {
+        push("--lora");
+        push(&adapter.path);
+    }
+    // MoE expert offload: first N expert layers stay in RAM instead of VRAM.
+    if let Some(n) = r.n_cpu_moe {
+        if n > 0 {
+            push("--n-cpu-moe");
+            push(&n.to_string());
+        }
+    }
     args
+}
+
+/// Payload for `POST /lora-adapters`: `[{ id, scale }]`.
+///
+/// llama-server resets every adapter that is missing from the body, so the
+/// list must always be complete and in argv order. `None` without adapters.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoraScale {
+    pub id: usize,
+    #[serde(serialize_with = "ser_scale")]
+    pub scale: f64,
+}
+
+pub fn lora_scale_payload(r: &Resolved) -> Option<Vec<LoraScale>> {
+    if r.lora_adapters.is_empty() {
+        return None;
+    }
+    Some(
+        r.lora_adapters
+            .iter()
+            .enumerate()
+            .map(|(id, adapter)| LoraScale {
+                id,
+                scale: adapter.scale,
+            })
+            .collect(),
+    )
 }
 
 /// Short label for the UI badge, e.g. `K q4_0 · V q8_0 · FA`.
@@ -453,6 +579,14 @@ pub fn summary(r: &Resolved) -> String {
     }
     if r.gpu_layers != 999 {
         bits.push(format!("ngl {}", r.gpu_layers));
+    }
+    if !r.lora_adapters.is_empty() {
+        bits.push(format!("LoRA {}", r.lora_adapters.len()));
+    }
+    if let Some(n) = r.n_cpu_moe {
+        if n > 0 {
+            bits.push(format!("MoE {n}"));
+        }
     }
     bits.join(" · ")
 }
@@ -1036,5 +1170,139 @@ mod tests {
             .rope_freq_base,
             Some(1000000.5)
         );
+    }
+
+    /* --------------------------- LoRA / MoE --------------------------- */
+
+    #[test]
+    fn normalize_lora_drops_commas_clamps_scale_and_caps_the_list() {
+        let out = normalize_lora_adapters(&json!([
+            { "path": "  /loras/a.gguf  ", "scale": 0.75 },
+            { "path": "/loras/komma,im,pfad.gguf" },
+            { "path": "" },
+            { "nonsense": true },
+            { "path": "/loras/b.gguf", "scale": 99 },
+            { "path": "/loras/c.gguf", "scale": -4 }
+        ]));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].path, "/loras/a.gguf");
+        assert_eq!(out[0].scale, 0.75);
+        assert_eq!(out[1].path, "/loras/b.gguf");
+        assert_eq!(out[1].scale, LORA_SCALE.1);
+        assert_eq!(out[2].scale, LORA_SCALE.0);
+
+        let many: Vec<Value> = (0..LORA_MAX + 5)
+            .map(|i| json!({ "path": format!("/loras/l{i}.gguf") }))
+            .collect();
+        let capped = normalize_lora_adapters(&Value::Array(many));
+        assert_eq!(capped.len(), LORA_MAX);
+        assert_eq!(capped[0].scale, 1.0, "missing strength means 1.0");
+
+        assert!(normalize_lora_adapters(&Value::Null).is_empty());
+        assert!(normalize_lora_adapters(&json!("a.gguf")).is_empty());
+    }
+
+    #[test]
+    fn llama_args_uses_one_lora_flag_per_adapter_and_never_lora_scaled() {
+        let r = resolve(
+            &json!({}),
+            &json!({ "loraAdapters": [
+                { "path": "C:\\models\\lora-a.gguf", "scale": 0.5 },
+                { "path": "/loras/b.gguf" }
+            ] }),
+            &json!({}),
+        );
+        let args = llama_args(&r, LlamaArgsOptions::default());
+        assert!(
+            !args.iter().any(|a| a == "--lora-scaled"),
+            "--lora-scaled splits Windows paths at the colon"
+        );
+        assert_eq!(args.iter().filter(|a| *a == "--lora").count(), 2);
+        let first = args.iter().position(|a| a == "--lora").expect("--lora");
+        assert_eq!(args[first + 1], "C:\\models\\lora-a.gguf");
+        assert_eq!(args[first + 3], "/loras/b.gguf");
+
+        let plain = llama_args(
+            &resolve(&json!({}), &json!({}), &json!({})),
+            LlamaArgsOptions::default(),
+        );
+        assert!(!plain.iter().any(|a| a == "--lora"));
+    }
+
+    #[test]
+    fn llama_args_n_cpu_moe_only_when_it_actually_offloads() {
+        let off = llama_args(
+            &resolve(&json!({}), &json!({ "nCpuMoe": 0 }), &json!({})),
+            LlamaArgsOptions::default(),
+        );
+        assert!(!off.iter().any(|a| a == "--n-cpu-moe"), "0 means off");
+
+        let args = llama_args(
+            &resolve(&json!({}), &json!({ "nCpuMoe": 12 }), &json!({})),
+            LlamaArgsOptions::default(),
+        );
+        assert_eq!(tsv(&args, "--n-cpu-moe").as_deref(), Some("12"));
+        assert_eq!(normalize(&json!({ "nCpuMoe": 5000 })).n_cpu_moe, Some(999));
+    }
+
+    #[test]
+    fn lora_scale_payload_covers_the_whole_list_in_argv_order() {
+        let r = resolve(
+            &json!({}),
+            &json!({ "loraAdapters": [
+                { "path": "/a.gguf", "scale": 0.5 },
+                { "path": "/b.gguf", "scale": 2 }
+            ] }),
+            &json!({}),
+        );
+        let payload = lora_scale_payload(&r).expect("payload");
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[0].id, 0);
+        assert_eq!(payload[0].scale, 0.5);
+        assert_eq!(payload[1].id, 1);
+        assert_eq!(payload[1].scale, 2.0);
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(
+            json,
+            json!([{ "id": 0, "scale": 0.5 }, { "id": 1, "scale": 2 }])
+        );
+
+        assert!(lora_scale_payload(&resolve(&json!({}), &json!({}), &json!({}))).is_none());
+    }
+
+    #[test]
+    fn llama_args_from_call_layer_wins_over_model_layer() {
+        let r = resolve(
+            &json!({}),
+            &json!({ "loraAdapters": [{ "path": "/model.gguf" }], "nCpuMoe": 4 }),
+            &json!({ "loraAdapters": [{ "path": "/call.gguf" }], "nCpuMoe": 9 }),
+        );
+        let args = llama_args(&r, LlamaArgsOptions::default());
+        assert!(args.iter().any(|a| a == "/call.gguf"));
+        assert!(!args.iter().any(|a| a == "/model.gguf"));
+        assert_eq!(tsv(&args, "--n-cpu-moe").as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn stored_lora_scale_serialises_like_json_stringify() {
+        let clean = normalize(&json!({ "loraAdapters": [{ "path": "/a.gguf", "scale": 1 }] }));
+        let json = serde_json::to_string(&clean).expect("json");
+        assert!(json.contains("\"scale\":1}"), "{json}");
+        assert!(json.contains("\"loraAdapters\""));
+        // Roundtrip keeps the adapters
+        let back: Overrides = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back, clean);
+    }
+
+    #[test]
+    fn summary_mentions_lora_count_and_moe_offload() {
+        let r = resolve(
+            &json!({}),
+            &json!({ "loraAdapters": [{ "path": "/a.gguf" }], "nCpuMoe": 6 }),
+            &json!({}),
+        );
+        let s = summary(&r);
+        assert!(s.contains("LoRA 1"), "{s}");
+        assert!(s.contains("MoE 6"), "{s}");
     }
 }

@@ -16,6 +16,7 @@ const ms = require('./model-settings');
 const attachments = require('./attachments');
 const benchmarks = require('./benchmarks');
 const sc = require('./server-config');
+const slender = require('./slender-engine');
 const gguf = require('./gguf-meta');
 const images = require('./image-service');
 const { PRESETS } = require('./presets');
@@ -99,6 +100,9 @@ function defaultSettings() {
     // Backend-Wahl im Server-Tab: 'auto' = Empfehlung der Hardware-Erkennung,
     // sonst die ID eines installierten Backends (z. B. 'linux-vulkan').
     backendPreference: 'auto',
+    // SlenderEngine-Ordner (venv + gebauter Engine). Nur über den Dialog setzbar
+    // (main: pickSlenderRoot) — nie aus einer Modell-Einstellung übernommen.
+    slenderRoot: '',
     server: { ...sc.DEFAULTS },
     // Bilder-Tab: eigene Ordner, ComfyUI-Ziel und Altersbestätigung. Die Pfade
     // bleiben leer, damit image-service sie aus dem App-Datenordner ableitet.
@@ -172,7 +176,25 @@ function resolveModelSettings(modelId, call = {}) {
 }
 
 async function saveModelSettings(key, patch) {
+  // Engine-Wert streng prüfen: normalize() verwirft Unbekanntes (das Lesen einer
+  // Datei darf nie werfen), aber ein Tippfehler aus der Oberfläche soll nicht
+  // still als llama.cpp durchgehen.
+  if (patch && patch.engine !== undefined && patch.engine !== null && String(patch.engine).trim() !== '') {
+    const e = String(patch.engine).trim().toLowerCase();
+    if (!ms.ENGINES.includes(e)) throw new Error(i18n.t('error.invalidEngine', { engine: String(patch.engine) }));
+  }
   const clean = ms.normalize(patch);
+  // LoRA-Adapter muessen als echte Dateien existieren — sonst startet llama-server
+  // mit einem Pfad ins Leere (Renderer-Werte sind nicht vertrauenswuerdig).
+  if (Array.isArray(clean.loraAdapters) && clean.loraAdapters.length) {
+    for (const entry of clean.loraAdapters) {
+      const adapterPath = path.resolve(String(entry.path));
+      let st = null;
+      try { st = await fsp.stat(adapterPath); } catch { st = null; }
+      if (!st || !st.isFile()) throw new Error(i18n.t('error.loraMissing', { path: entry.path }));
+      entry.path = adapterPath;
+    }
+  }
   if (Object.keys(clean).length) modelSettingsStore[key] = clean;
   else delete modelSettingsStore[key];
   await ms.writeStore(modelSettingsFile(), modelSettingsStore);
@@ -413,6 +435,9 @@ function registerIpc() {
     defaultCache: ms.DEFAULT_CACHE,
     limits: ms.LIMITS,
     keys: ms.ALL_KEYS,
+    lora: { max: ms.LORA_MAX, scale: ms.LORA_SCALE },
+    engines: ms.ENGINES,
+    defaultEngine: ms.DEFAULT_ENGINE,
   }));
 
   handle('modelSettings:get', async (_e, modelId) => {
@@ -435,6 +460,21 @@ function registerIpc() {
     delete modelSettingsStore[key];
     await ms.writeStore(modelSettingsFile(), modelSettingsStore);
     return { key, stored: {}, resolved: resolveModelSettings(modelId) };
+  });
+
+  // Adapter-Datei fuer einen LoRA-Patch auswaehlen (nur regulaere Dateien).
+  handle('modelSettings:pickLora', async () => {
+    const res = await dialog.showOpenDialog(win, {
+      title: i18n.t('ms.loraPickTitle'),
+      properties: ['openFile'],
+      filters: [{ name: 'GGUF / LoRA', extensions: ['gguf'] }],
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const file = path.resolve(res.filePaths[0]);
+    let st = null;
+    try { st = await fsp.stat(file); } catch { st = null; }
+    if (!st || !st.isFile()) throw new Error(i18n.t('error.loraMissing', { path: file }));
+    return { canceled: false, path: file };
   });
 
   handle('models:delete', async (_e, id) => {
@@ -483,7 +523,6 @@ function registerIpc() {
   });
 
   handle('server:start', async (_e, opts) => {
-    const installed = await backends.listInstalled(settings.backendsDir);
     // Modellpfad muss aus einem eingerichteten Modellordner stammen (Haupt- oder
     // Zusatzordner) — der Renderer liefert den Pfad, also wird er hier geprüft.
     let modelPath;
@@ -496,17 +535,7 @@ function registerIpc() {
     // es nie bekommen (llama.cpp kann keinen ONNX-Ordner laden). Die Wahl passiert in
     // backends.pickForModel, damit die Badges in der Oberfläche dasselbe sagen.
     const isOnnx = !!(opts.isOnnx || isOnnxModelDir(modelPath));
-    // Reihenfolge: explizite Wahl im Aufruf → Modell-spezifischer Backend-Override →
-    // gespeicherte Backend-Präferenz des Nutzers (Server-Tab) → Empfehlung der
-    // Hardware-Erkennung.
     const modelKey = ms.modelKey(opts.modelId || modelPath);
-    const modelBackend = (modelSettingsStore[modelKey] || {}).backend;
-    const pref = opts.backendId
-      || (modelBackend && modelBackend !== 'auto' ? modelBackend : null)
-      || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
-    const primary = pref || (hwCache && hwCache.recommendation ? hwCache.recommendation.primary : null);
-    const backend = backends.pickForModel(installed, { primary, isOnnx, modelPath });
-    if (!backend) throw new Error(i18n.t(isOnnx ? 'error.onnxBackendMissing' : 'error.noBackend'));
     // ctx/gpuLayers aus dem Renderer sind die globalen Werte (bzw. die
     // Fit-Empfehlung) — sie bilden die BASIS. Modellspezifische Einstellungen
     // haben Vorrang, explizite Overrides im Aufruf nochmal darüber.
@@ -516,13 +545,46 @@ function registerIpc() {
         ctx: opts.ctx || settings.ctx,
         gpuLayers: opts.gpuLayers !== undefined ? opts.gpuLayers : settings.gpuLayers,
       },
-      model: modelSettingsStore[ms.modelKey(opts.modelId || modelPath)] || {},
+      model: modelSettingsStore[modelKey] || {},
       call: callOverrides,
     });
+    const presetId = opts.preset || settings.lastPreset || 'balanced';
+
+    // SlenderEngine: eigener Startpfad, kein llama.cpp-Backend nötig. Der
+    // Engine-Ordner kommt ausschließlich aus der globalen Einstellung (Main-
+    // Dialog) — der Renderer kann hier keinen Pfad einschleusen.
+    if (resolved.engine === slender.ENGINE_ID) {
+      if (isOnnx) throw new Error(i18n.t('slender.ggufOnly', { path: modelPath }));
+      const root = String(settings.slenderRoot || '').trim();
+      if (!root) throw new Error(i18n.t('error.slenderRootMissing'));
+      const result = await server.startServer({
+        modelPath,
+        presetId,
+        overrides: callOverrides,
+        resolved,
+        serverConfig: serverFlags(),
+        slenderRoot: root,
+        hw: hwCache,
+      });
+      await saveSettings({ lastPreset: result.preset, lastModelId: opts.modelId || null });
+      return { ...result, backend: slender.ENGINE_ID, settings: resolved, loraWarning: server.getState().loraWarning };
+    }
+
+    // Reihenfolge: explizite Wahl im Aufruf → Modell-spezifischer Backend-Override →
+    // gespeicherte Backend-Präferenz des Nutzers (Server-Tab) → Empfehlung der
+    // Hardware-Erkennung.
+    const installed = await backends.listInstalled(settings.backendsDir);
+    const modelBackend = (modelSettingsStore[modelKey] || {}).backend;
+    const pref = opts.backendId
+      || (modelBackend && modelBackend !== 'auto' ? modelBackend : null)
+      || (settings.backendPreference && settings.backendPreference !== 'auto' ? settings.backendPreference : null);
+    const primary = pref || (hwCache && hwCache.recommendation ? hwCache.recommendation.primary : null);
+    const backend = backends.pickForModel(installed, { primary, isOnnx, modelPath });
+    if (!backend) throw new Error(i18n.t(isOnnx ? 'error.onnxBackendMissing' : 'error.noBackend'));
     const result = await server.startServer({
       serverPath: backend.serverPath,
       modelPath,
-      presetId: opts.preset || settings.lastPreset || 'balanced',
+      presetId,
       onnxPython: backend && backend.id === 'onnx' ? backend.serverPath : undefined,
       overrides: callOverrides,
       resolved,
@@ -530,7 +592,7 @@ function registerIpc() {
       hw: hwCache,
     });
     await saveSettings({ lastPreset: result.preset, lastModelId: opts.modelId || null });
-    return { ...result, backend: backend.id, settings: resolved };
+    return { ...result, backend: backend.id, settings: resolved, loraWarning: server.getState().loraWarning };
   });
 
   handle('server:stop', async () => server.stopServer());
@@ -574,6 +636,26 @@ function registerIpc() {
     const res = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
     if (res.canceled || !res.filePaths.length) return null;
     return res.filePaths[0];
+  });
+
+  /**
+   * SlenderEngine-Ordner wählen. Der Ordner bestimmt, welches Python welchen
+   * Code startet — deshalb ausschließlich hier (Main-Prozess, echter Dialog)
+   * und nie aus einem Renderer- oder Modell-Setting. Rückgabe: Pfad oder null.
+   */
+  handle('dialog:pickSlenderRoot', async () => {
+    const res = await dialog.showOpenDialog(win, {
+      title: i18n.t('slender.dirTitle'),
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    const dir = path.resolve(res.filePaths[0]);
+    const info = slender.inspectRoot(dir);
+    if (!info.ok) {
+      throw new Error(i18n.t('slender.invalidRoot', { path: dir, missing: info.missing.join(', ') }));
+    }
+    await saveSettings({ slenderRoot: info.root });
+    return info.root;
   });
 
   handle('shell:openExternal', async (_e, url) => {

@@ -90,7 +90,7 @@ window.api = {
     remove: async () => ({}),
   },
   shell: { showModels: async () => ({}), openExternal: async () => ({}) },
-  dialog: { pickFolder: async () => null },
+  dialog: { pickFolder: async () => null, pickSlenderRoot: async () => '/opt/SlenderEngine' },
   update: {
     check: async () => ({ updateAvailable: false, latest: { tag: 'v1.1.0' } }),
     download: async () => { await new Promise((r) => setTimeout(r, 600)); return { assetPath: '/tmp/mh-update.AppImage', size: 1048576 }; },
@@ -585,7 +585,8 @@ with sync_playwright() as p:
       window.__msCalls = [];
       const ID = 'owner__model/model-Q4_K_M.gguf';
       window.api.modelSettings = {
-        schema: async () => ({ cacheTypes: ['f16','bf16','f32','q8_0','q5_1','q5_0','q4_1','q4_0','iq4_nl'], defaultCache: 'f16', limits: {}, keys: [] }),
+        schema: async () => ({ cacheTypes: ['f16','bf16','f32','q8_0','q5_1','q5_0','q4_1','q4_0','iq4_nl'], defaultCache: 'f16', limits: {}, keys: [], lora: { max: 2, scale: [0, 2] } }),
+        pickLora: async () => ({ canceled: false, path: '/tmp/loras/style-q4.gguf' }),
         get: async (id) => ({ key: id, stored: window.__msStore[id] || {}, resolved: {}, summary: '' }),
         set: async (id, patch) => {
           window.__msCalls.push(['set', id, patch]);
@@ -695,6 +696,78 @@ with sync_playwright() as p:
           len(empty.get("calls", [])) == 1 and empty["calls"][0][2] == {}
           and empty.get("store", {}) == {},
           json.dumps(empty, ensure_ascii=False))
+
+    # Feature: LoRA-Adapter im Modell-Dialog (Klick -> Liste -> Speichern)
+    lora = page.evaluate("""async () => {
+      window.__msCalls = [];
+      document.querySelector('[data-act="model-settings"]').click();
+      await new Promise(r => setTimeout(r, 450));
+      const addBtn = document.querySelector('#ms-lora-add');
+      if (!addBtn) return { error: 'kein Adapter-Button' };
+      const emptyBefore = (document.querySelector('#ms-lora-list') || {}).textContent || '';
+      addBtn.click();
+      await new Promise(r => setTimeout(r, 250));
+      const row = document.querySelector('#ms-lora-list .ms-lora-row');
+      if (!row) return { error: 'Adapter-Zeile fehlt', emptyBefore };
+      const name = row.querySelector('.ms-lora-name').textContent;
+      const scale = row.querySelector('[data-lora-scale="0"]');
+      scale.value = '0.5';
+      scale.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#ms-save').click();
+      await new Promise(r => setTimeout(r, 550));
+      const saved = window.__msCalls.slice();
+      // Wieder oeffnen: gespeicherter Adapter muss geladen sein, Entfernen leert die Liste
+      document.querySelector('[data-act="model-settings"]').click();
+      await new Promise(r => setTimeout(r, 450));
+      const loadedRows = document.querySelectorAll('#ms-lora-list .ms-lora-row').length;
+      const rm = document.querySelector('[data-lora-remove="0"]');
+      if (!rm) return { error: 'kein Entfernen-Button', name, saved };
+      rm.click();
+      await new Promise(r => setTimeout(r, 150));
+      const emptyAfterRemove = !document.querySelector('#ms-lora-list .ms-lora-row');
+      const addDisabled = document.querySelector('#ms-lora-add').disabled;
+      document.querySelector('#ms-save').click();
+      await new Promise(r => setTimeout(r, 550));
+      return { name, loadedRows, emptyAfterRemove, addDisabled,
+               saved: saved[0] ? saved[0][2] : {}, latest: window.__msCalls.slice(-1)[0] ? window.__msCalls.slice(-1)[0][2] : {} };
+    }""")
+    check("LoRA: Adapter hinzufuegen, Staerke setzen, speichern und entfernen",
+          lora.get("error") is None
+          and lora.get("name") == "style-q4.gguf"
+          and lora.get("loadedRows") == 1
+          and lora.get("emptyAfterRemove") is True
+          and (lora.get("saved") or {}).get("loraAdapters") == [{"path": "/tmp/loras/style-q4.gguf", "scale": 0.5}]
+          and (lora.get("latest") or {}).get("loraAdapters") == [],
+          json.dumps(lora, ensure_ascii=False))
+
+    # Engine wechseln, speichern und erneut öffnen.
+    import os
+    shots = os.getenv('MODEL_HARBOR_SHOTS')
+    page.evaluate("document.querySelector('#update-dialog').close(); clearToasts()")
+    page.click('#models-tabs [data-tab="local"]')
+    page.wait_for_selector('#local-list [data-act="model-settings"]')
+    if shots:
+        page.screenshot(path=f'{shots}/modelle.png')
+    page.locator('#local-list [data-act="model-settings"]').first.click()
+    page.select_option('#ms-engine', 'slender')
+    check('Slender: Installation erforderlich, keine llama.cpp-Regler',
+          page.is_disabled('#ms-save') and not page.is_visible('#ms-backend')
+          and not page.is_visible('#ms-kv') and page.is_visible('#ms-ctx'))
+    page.click('#ms-pick')
+    page.click('#ms-lora-add')
+    page.wait_for_selector('.ms-lora-row')
+    if shots:
+        page.screenshot(path=f'{shots}/slender.png')
+    page.click('#ms-save')
+    page.wait_for_selector('#model-settings-dialog', state='hidden')
+    page.locator('#local-list [data-act="model-settings"]').first.click()
+    page.wait_for_selector('#ms-engine')
+    check('Slender: Engine und Adapter gespeichert', page.input_value('#ms-engine') == 'slender'
+          and page.is_visible('.ms-lora-row'))
+    page.select_option('#ms-engine', 'llama')
+    check('llama.cpp: Backend wieder sichtbar', page.is_visible('#ms-backend'))
+    page.click('#ms-reset')
+    page.wait_for_selector('#model-settings-dialog', state='hidden')
 
     # Feature: Server-Tab (API fuer Agenten) inkl. LAN-Schalter
     nav_order = page.evaluate("() => [...document.querySelectorAll('.nav-item')].map(b => b.dataset.view)")

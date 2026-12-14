@@ -255,10 +255,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn katalog_enthaelt_841_schluessel() {
+    fn katalog_enthaelt_854_schluessel() {
         assert_eq!(
             catalog().len(),
-            841,
+            854,
             "Katalogzahl weicht ab — Katalog neu extrahieren (scripts/extract-i18n.mjs) und Zahl anpassen"
         );
     }

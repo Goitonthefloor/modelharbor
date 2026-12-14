@@ -5,6 +5,7 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self' file:; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src 'self' data: file:; font-src 'self' file:; connect-src http://127.0.0.1:* http://localhost:*">
   <title>ModelHarbor</title>
+  <link rel="stylesheet" href="fonts.css">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -12,9 +13,12 @@
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2.5 4 7v10l8 4.5 8-4.5V7l-8-4.5Z"></path>
-            <path d="M4 7l8 4.5L20 7M12 11.5v10"></path>
+          <svg viewBox="0 0 46 48" width="26" height="27" aria-hidden="true">
+            <path fill="#d25438" d="m23 2 10 8H13zM18 18h10l2 16H16z"></path>
+            <path fill="#fff7e2" d="M17.5 23 29 20l.7 5-13 3.5z"></path>
+            <path fill="#104651" d="M15 10h16v7h-3v-5H18v5h-3zm-2 6h20v3H13zM22 30h3v5h-3z"></path>
+            <path d="m10 11-6-2m6 6-6 2m32-6 6-2m-6 6 6 2" stroke="#d25438" stroke-width="2.3" fill="none"></path>
+            <path d="M3 35q4-3 10 0t10 0t10 0t10 0M6 41q4-3 9 0t9 0t9 0 7 0" stroke="#075d60" stroke-width="3.6" fill="none"></path>
           </svg>
         </div>
         <div class="brand-text">
@@ -54,6 +58,34 @@
         </button>
       </nav>
 
+
+      <div class="side-foot" id="side-theme">
+        <div class="side-block">
+          <div class="side-label" data-i18n="sidebar.theme">Erscheinungsbild</div>
+          <div class="theme-toggle">
+            <button class="theme-btn is-active" data-theme="light" title="Hell" aria-label="Helles Design">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="19.36" x2="19.78" y2="20.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+            </button>
+            <button class="theme-btn" data-theme="dark" title="Dunkel" aria-label="Dunkles Design">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="side-foot" id="side-theme">
+        <div class="side-block">
+          <div class="side-label" data-i18n="sidebar.theme">Erscheinungsbild</div>
+          <div class="theme-toggle">
+            <button class="theme-btn is-active" data-theme="light" title="Hell" aria-label="Helles Design">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="19.36" x2="19.78" y2="20.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+            </button>
+            <button class="theme-btn" data-theme="dark" title="Dunkel" aria-label="Dunkles Design">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+            </button>
+          </div>
+        </div>
+      </div>
       <div class="side-foot" id="side-status">
         <div class="side-hint" data-i18n="sidebar.detecting">Hardware wird erkannt …</div>
       </div>

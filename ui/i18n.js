@@ -511,6 +511,9 @@
     'sidebar.backendRecommended': { de: 'Empfehlung für diese Hardware', en: 'recommended for this hardware' },
     'sidebar.backendNotInstalled': { de: 'noch nicht installiert', en: 'not installed yet' },
     'sidebar.backendMissing': { de: 'kein Backend verfügbar', en: 'no backend available' },
+    'sidebar.theme': { de: 'Erscheinungsbild', en: 'Appearance' },
+    'sidebar.themeLight': { de: 'Hell', en: 'Light' },
+    'sidebar.themeDark': { de: 'Dunkel', en: 'Dark' },
     'sidebar.model': { de: 'Modell', en: 'Model' },
     'sidebar.loading': { de: 'lädt …', en: 'loading …' },
     'sidebar.noneLoaded': { de: 'keins geladen', en: 'none loaded' },
@@ -847,6 +850,35 @@
       en: 'KV cache at {ctx} tokens: ~{gb} GB · {pct} % of f16',
     },
     'ms.advanced': { de: 'Erweitert', en: 'Advanced' },
+    'ms.nCpuMoe': { de: 'MoE-Layer auf der CPU', en: 'MoE layers on the CPU' },
+    'ms.nCpuMoeHint': {
+      de: 'Erste N Experten-Layer im RAM statt im VRAM (0 = aus)',
+      en: 'First N expert layers in RAM instead of VRAM (0 = off)',
+    },
+    'models.more': { de: 'Weitere Aktionen', en: 'More actions' },
+    'ms.engineLabel': { de: 'Inferenz-Engine', en: 'Inference engine' },
+    'ms.localEngine': { de: 'Nur lokal. Wähle eine vertrauenswürdige SlenderEngine-Installation mit .venv und Build. Der Ordner gilt sofort für alle Modelle.', en: 'Local only. Select a trusted SlenderEngine installation with .venv and build. This folder applies immediately to all models.' },
+    'ms.noRoot': { de: 'Installation fehlt', en: 'Installation required' },
+    'ms.pickRoot': { de: 'Ordner wählen', en: 'Choose folder' },
+    'ms.loraSection': { de: 'LoRA-Adapter', en: 'LoRA adapters' },
+    'ms.loraHint': {
+      de: 'Nur GGUF-Adapter für genau dieses Basismodell verwenden. Bei Qwen müssen auch Version und Modellgröße stimmen.',
+      en: 'Use GGUF adapters trained for this exact base model. For Qwen, match the version and model size too.',
+    },
+    'ms.loraEmpty': { de: 'Keine Adapter — das Modell läuft unverändert.', en: 'No adapters — the model runs unchanged.' },
+    'ms.loraAdd': { de: 'Adapter hinzufügen', en: 'Add adapter' },
+    'ms.loraScale': { de: 'Stärke', en: 'Strength' },
+    'ms.loraScaleHint': {
+      de: 'Wie stark der Adapter wirkt (1 = volle Wirkung, 0 = aus)',
+      en: 'How strongly the adapter applies (1 = full effect, 0 = off)',
+    },
+    'ms.loraRemove': { de: 'Adapter entfernen', en: 'Remove adapter' },
+    'ms.loraMax': { de: 'Mehr als {max} Adapter gehen nicht.', en: 'No more than {max} adapters.' },
+    'ms.loraPickTitle': { de: 'LoRA-Adapter wählen', en: 'Choose a LoRA adapter' },
+    'ms.loraScaleFailed': {
+      de: 'Adapter sind geladen, aber die Stärke ließ sich nicht setzen — es gilt 1.0. Details im Server-Log.',
+      en: 'Adapters are loaded, but the strength could not be set — 1.0 is used. See the server log.',
+    },
     'ms.batchSize': { de: 'Batch-Größe', en: 'Batch size' },
     'ms.ubatchSize': { de: 'Micro-Batch', en: 'Micro batch' },
     'ms.threads': { de: 'CPU-Threads', en: 'CPU threads' },
@@ -947,6 +979,10 @@
     'server.copied': { de: 'Kopiert', en: 'Copied' },
     'server.logs': { de: 'Server-Log', en: 'Server log' },
     'server.logsEmpty': { de: 'Noch keine Ausgaben', en: 'No output yet' },
+    'server.tokenCounter': { de: 'Token-Durchsatz', en: 'Token Throughput' },
+    'server.prefillTps': { de: 'Prefill', en: 'Prefill' },
+    'server.decodeTps': { de: 'Decode', en: 'Decode' },
+    'server.tokenStatsEmpty': { de: 'Noch keine Messung — starte eine Chat-Anfrage.', en: 'No measurement yet — send a chat request.' },
     'server.notRunningHint': {
       de: 'Server ist gestoppt — die Adressen gelten erst nach dem Start.',
       en: 'Server is stopped — the addresses apply once it is started.',
@@ -1205,6 +1241,42 @@
     },
     'error.backendMissing': { de: 'Backend fehlt: {path}', en: 'Backend missing: {path}' },
     'error.modelFileMissing': { de: 'Modelldatei fehlt: {path}', en: 'Model file missing: {path}' },
+    'error.loraMissing': {
+      de: 'LoRA-Adapter fehlt oder ist keine Datei: {path}',
+      en: 'LoRA adapter is missing or not a file: {path}',
+    },
+    'error.loraScale': {
+      de: 'LoRA-Skalierung nicht gesetzt (HTTP {status}). Der Server läuft mit Stärke 1.0 weiter.',
+      en: 'LoRA scaling was not applied (HTTP {status}). The server keeps running with strength 1.0.',
+    },
+    'error.slenderRootMissing': {
+      de: 'Kein SlenderEngine-Ordner gewählt. Bitte in den Einstellungen den SlenderEngine-Ordner auswählen.',
+      en: 'No SlenderEngine folder selected. Choose the SlenderEngine directory in settings.',
+    },
+    'slender.dirTitle': {
+      de: 'SlenderEngine-Ordner wählen (mit venv und gebauter Engine)',
+      en: 'Select SlenderEngine folder (with venv and built engine)',
+    },
+    'slender.invalidRoot': {
+      de: 'Kein gültiger SlenderEngine-Ordner: {path}. Fehlt: {missing}. Erwartet werden server/__main__.py, ein venv (.venv oder venv) und ein gebautes Binary unter build/<preset>/.',
+      en: 'Not a valid SlenderEngine root: {path}. Missing: {missing}. Expected: server/__main__.py, a venv (.venv or venv), and a built binary under build/<preset>/.',
+    },
+    'slender.ggufOnly': {
+      de: 'SlenderEngine läuft nur mit GGUF-Dateien. {path} ist keine .gguf-Datei.',
+      en: 'SlenderEngine only runs GGUF model files. {path} is not a .gguf file.',
+    },
+    'slender.unsupported': {
+      de: 'Diese Einstellungen gelten nur für llama.cpp und werden von SlenderEngine nicht unterstützt: {keys}. Bitte zurücksetzen oder die Engine auf llama stellen.',
+      en: 'These settings only apply to llama.cpp and are not supported by SlenderEngine: {keys}. Reset them or switch the engine back to llama.',
+    },
+    'slender.localOnly': {
+      de: 'SlenderEngine läuft nur lokal (127.0.0.1). Host {host} ist im Server-Profil nicht erlaubt.',
+      en: 'SlenderEngine only runs locally (127.0.0.1). Host {host} is not allowed in the server settings.',
+    },
+    'slender.startFailed': {
+      de: 'SlenderEngine meldet einen Fehler (Status {state}). {tail}',
+      en: 'SlenderEngine reported an error (state {state}). {tail}',
+    },
     'error.hfRestricted': {
       de: 'Dieses Modell ist bei HuggingFace eingeschränkt (Login/AGB nötig). Bitte ein anderes Modell wählen.',
       en: 'This model is restricted on HuggingFace (login/terms required). Please choose another model.',
@@ -1219,6 +1291,10 @@
     'error.downloadTimeout': { de: 'Zeitüberschreitung beim Download', en: 'Timeout during download' },
     'error.fileNotInRepo': { de: 'Datei {file} wurde im Repo nicht gefunden', en: 'File {file} was not found in the repo' },
     'error.invalidPath': { de: 'Ungültiger Pfad', en: 'Invalid path' },
+    'error.invalidEngine': {
+      de: 'Unbekannte Engine „{engine}“. Erlaubt sind: llama, slender.',
+      en: 'Unknown engine "{engine}". Allowed values: llama, slender.',
+    },
     'error.digestMissing': {
       de: 'Keine Prüfsumme für {file} verfügbar — Download abgelehnt (wird nicht entpackt oder gestartet).',
       en: 'No checksum available for {file} — download rejected (not extracted or started).',

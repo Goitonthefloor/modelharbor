@@ -11,8 +11,13 @@ const http = require('http');
 const { samplingArgs, getPreset } = require('./presets');
 const scfg = require('./server-config');
 const { findVisionProjector } = require('./models');
+const slender = require('./slender-engine');
 
 let proc = null;
+// SlenderEngine läuft als Python-Prozess, der seinerseits das Engine-Binary
+// startet. Nur diese Engine wird als Prozessgruppe gestartet, damit ein Stop
+// auch das Kind (VRAM!) sicher mitnimmt.
+let procGroup = false;
 let state = {
   running: false,
   starting: false,
@@ -26,10 +31,14 @@ let state = {
   model: null,
   preset: null,
   startedAt: null,
+  // Gestartete Engine: 'llama' (llama.cpp/ONNX) oder 'slender'.
+  engine: null,
   // Bilder (Vision) kann der Server nur anbieten, wenn neben dem Modell ein
   // mmproj-Projektor liegt — das UI sperrt den Bild-Anhang sonst.
   vision: false,
   error: null,
+  // Grund, falls die LoRA-Skalierung nach dem Start nicht gesetzt werden konnte.
+  loraWarning: null,
 };
 let logs = [];
 const MAX_LOGS = 500;
@@ -83,6 +92,45 @@ function httpGet(url, timeoutMs = 2000) {
   });
 }
 
+/** JSON-POST an den lokalen llama-server. Auth-Header nur, wenn ein Key gesetzt ist. */
+function httpPostJson(url, payload, { apiKey = '', timeoutMs = 4000 } = {}) {
+  return new Promise((resolve) => {
+    let data;
+    try { data = JSON.stringify(payload); } catch { resolve({ status: 0, body: '' }); return; }
+    const target = new URL(url);
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) };
+    if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname,
+      method: 'POST',
+      headers,
+      timeout: timeoutMs,
+    }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('timeout', () => { req.destroy(); resolve({ status: 0, body: '' }); });
+    req.on('error', () => resolve({ status: 0, body: '' }));
+    req.write(data);
+    req.end();
+  });
+}
+
+/**
+ * Setzt die Skalierung der LoRA-Adapter am laufenden Server (POST /lora-adapters).
+ * Die Adapter selbst kommen per `--lora` mit; ihre Skalierung ist nur über diese
+ * Laufzeit-API setzbar — `--lora-scaled` kann keine Windows-Pfade tragen.
+ */
+async function applyLoraScales(port, apiKey, payload, timeoutMs = 4000) {
+  if (!Array.isArray(payload) || !payload.length) return { ok: true, skipped: true };
+  const res = await httpPostJson(`http://127.0.0.1:${port}/lora-adapters`, payload, { apiKey, timeoutMs });
+  if (res.status !== 200) throw new Error(i18n.t('error.loraScale', { status: res.status || 0 }));
+  return { ok: true, skipped: false };
+}
+
 async function waitForHealth(port, { timeoutMs = 180000, onTick } = {}) {
   const start = Date.now();
   let lastStatus = 0;
@@ -96,6 +144,75 @@ async function waitForHealth(port, { timeoutMs = 180000, onTick } = {}) {
   }
   const tail = logs.slice(-12).map((l) => l.line).join('\n');
   throw new Error(i18n.t('error.modelLoadFailed', { status: lastStatus, tail }));
+}
+
+/**
+ * Health-Check für SlenderEngine. `/health` antwortet dort schon VOR dem
+ * Modell mit HTTP 200 und `loaded: false` — bereit ist die Engine erst bei
+ * `loaded: true` (state `ready`). `state: "error"` bricht sofort ab, statt die
+ * vollen 4 Minuten zu warten.
+ */
+async function waitForSlenderHealth(port, { timeoutMs = 240000, onTick } = {}) {
+  const start = Date.now();
+  let last = { state: 'unreachable', status: 0 };
+  while (Date.now() - start < timeoutMs) {
+    if (!proc) throw new Error(i18n.t('error.serverExited'));
+    const res = await httpGet(`http://127.0.0.1:${port}/health`);
+    last = slender.parseHealth(res.status, res.body);
+    if (last.state === 'ready') return true;
+    if (last.state === 'error') {
+      const tail = logs.slice(-12).map((l) => l.line).join('\n');
+      throw new Error(i18n.t('slender.startFailed', { state: last.engineState || 'error', tail }));
+    }
+    if (onTick) onTick({ elapsedMs: Date.now() - start, status: res.status, state: last });
+    await new Promise((r) => setTimeout(r, 700));
+  }
+  const tail = logs.slice(-12).map((l) => l.line).join('\n');
+  throw new Error(i18n.t('error.modelLoadFailed', { status: last.status || 0, tail }));
+}
+
+/**
+ * Startzeile fürs Log: Geheimnisse maskieren. Bei SlenderEngine steht der
+ * API-Key in argv (`--api-key`), und das Log landet in der Oberfläche und in
+ * der Logdatei — dort hat er nichts verloren.
+ */
+function redactArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--api-key' && i + 1 < args.length) { out.push(args[i], '***'); i++; continue; }
+    out.push(args[i]);
+  }
+  return out;
+}
+
+/** Kindprozess starten und an Logs/State hängen — gemeinsamer Pfad für alle Engines. */
+function launch(executable, args, { cwd, env, detached = false }) {
+  procGroup = false;
+  const p = spawn(executable, args, { cwd, env, windowsHide: true, detached });
+  if (detached) procGroup = true;
+  const handleChunk = (stream) => (chunk) => {
+    const text = chunk.toString();
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim()) pushLog(line.trimEnd(), stream);
+    }
+  };
+  p.stdout.on('data', handleChunk('out'));
+  p.stderr.on('data', handleChunk('err'));
+  p.on('error', (err) => {
+    logger.error('server spawn/process error', err);
+    pushLog(`Prozessfehler: ${err.message}`, 'err');
+    setState({ starting: false, running: false, error: err.message });
+    proc = null;
+    procGroup = false;
+  });
+  p.on('exit', (code, signal) => {
+    pushLog(`Prozess beendet (${code === null ? 'Signal' : 'Code'} ${code === null ? signal : code})`, 'info');
+    setState({ running: false, starting: false, pid: null, vision: false, error: code ? `Server beendet mit Code ${code}` : null });
+    proc = null;
+    procGroup = false;
+  });
+  proc = p;
+  return p;
 }
 
 function buildArgs({ serverPath, modelPath, presetId, overrides = {}, ctx, gpuLayers, threads, port, hw, resolved = null, serverConfig = null }) {
@@ -172,6 +289,11 @@ async function startServer(opts) {
   if (state.running || state.starting) {
     throw new Error(i18n.t('error.modelAlreadyRunning'));
   }
+  // Engine-Auswahl aus dem Modell-Profil: SlenderEngine hat einen eigenen
+  // Startpfad (Python-Server) und braucht kein llama.cpp-Backend.
+  if (opts.resolved && opts.resolved.engine === slender.ENGINE_ID) {
+    return startSlenderEngine(opts);
+  }
   const { serverPath, modelPath, presetId = 'balanced', overrides = {}, hw } = opts;
   if (!fs.existsSync(serverPath)) throw new Error(i18n.t('error.backendMissing', { path: serverPath }));
   if (!fs.existsSync(modelPath)) throw new Error(i18n.t('error.modelFileMissing', { path: modelPath }));
@@ -242,36 +364,12 @@ async function startServer(opts) {
     vision: isOnnx ? false : llamaVision,
     error: null,
   });
-  logger.debug(`startServer mode=${isOnnx ? 'onnx' : 'llama'} executable=${path.basename(executable)} argv=${args.join(' ')}`);
-  pushLog(`Starte: ${path.basename(executable)} ${args.join(' ')}`, 'info');
+  logger.debug(`startServer mode=${isOnnx ? 'onnx' : 'llama'} executable=${path.basename(executable)} argv=${redactArgs(args).join(' ')}`);
+  pushLog(`Starte: ${path.basename(executable)} ${redactArgs(args).join(' ')}`, 'info');
 
-  proc = spawn(executable, args, {
-    cwd: path.dirname(executable),
-    env,
-    windowsHide: true,
-  });
+  const launched = launch(executable, args, { cwd: path.dirname(executable), env });
 
-  const handleChunk = (stream) => (chunk) => {
-    const text = chunk.toString();
-    for (const line of text.split(/\r?\n/)) {
-      if (line.trim()) pushLog(line.trimEnd(), stream);
-    }
-  };
-  proc.stdout.on('data', handleChunk('out'));
-  proc.stderr.on('data', handleChunk('err'));
-  proc.on('error', (err) => {
-    logger.error('server spawn/process error', err);
-    pushLog(`Prozessfehler: ${err.message}`, 'err');
-    setState({ starting: false, running: false, error: err.message });
-    proc = null;
-  });
-  proc.on('exit', (code, signal) => {
-    pushLog(`Prozess beendet (Code ${code}${signal ? `, Signal ${signal}` : ''})`, 'info');
-    setState({ running: false, starting: false, pid: null, vision: false, error: code && code !== 0 ? `Server beendet mit Code ${code}` : null });
-    proc = null;
-  });
-
-  setState({ pid: proc.pid });
+  setState({ pid: launched.pid, engine: 'llama' });
 
   try {
     await waitForHealth(port, {
@@ -290,7 +388,142 @@ async function startServer(opts) {
   setState({ running: true, starting: false, startedAt: Date.now(), preset: presetId, sampling });
   logger.info(`model ready on port ${port}`);
   pushLog('Modell geladen — Chat ist bereit.', 'info');
+
+  // LoRA-Skalierung nachziehen: die Adapter stecken schon in der argv, ihre
+  // Skalierung setzt nur die Laufzeit-API (POST /lora-adapters). Ein Fehler
+  // kippt den Start nicht — das Modell läuft dann mit Skalierung 1.0 weiter,
+  // die Oberfläche warnt aber sichtbar.
+  let loraWarning = null;
+  const loraPayload = isOnnx ? null : require('./model-settings').loraScalePayload(opts.resolved || {});
+  if (loraPayload) {
+    try {
+      await applyLoraScales(port, sc.apiKey, loraPayload);
+      pushLog(`LoRA: ${loraPayload.length} Adapter aktiv — Skalierung gesetzt`, 'info');
+    } catch (e) {
+      loraWarning = e.message;
+      logger.error('LoRA-Skalierung fehlgeschlagen', e);
+      pushLog(`LoRA-Skalierung nicht gesetzt: ${e.message}`, 'err');
+    }
+  }
+  setState({ loraWarning });
   return { port, pid: proc.pid, model: modelPath, preset: presetId, host, apiKey: sc.apiKey || '', lan: host !== '127.0.0.1', vision: isOnnx ? false : llamaVision };
+}
+
+/**
+ * Startpfad für SlenderEngine (`python -m server` im gewählten Engine-Root).
+ *
+ * Bewusst getrennt von llama.cpp: eigene Flags, eigener Health-Check und
+ * eigene Prozessgruppe. Der Engine-Root kommt ausschließlich aus der globalen
+ * Einstellung `slenderRoot` (Main-Dialog), nie aus Modell-Einstellungen — sonst
+ * könnte ein Renderer beliebigen Python-Code ausführen.
+ */
+async function startSlenderEngine(opts) {
+  const { modelPath, presetId = 'balanced', overrides = {}, resolved = {} } = opts;
+  const sc = { ...(opts.serverConfig || {}) };
+  // Gleiche Mindestabsicherung wie bei llama.cpp: nie ohne API-Key starten.
+  sc.apiKey = String(sc.apiKey || '').trim();
+  if (!sc.apiKey) throw new Error(i18n.t('error.serverKeyRequired'));
+  const host = sc.host || '127.0.0.1';
+  if (!slender.isLoopbackHost(host)) throw new Error(i18n.t('slender.localOnly', { host }));
+
+  // SlenderEngine lädt GGUF-Dateien; ONNX-Ordner und Verzeichnisse sind hier
+  // grundsätzlich falsch. Klar melden statt später im Engine-Log zu rätseln.
+  let st = null;
+  try { st = fs.statSync(modelPath); } catch { st = null; }
+  if (!st || !st.isFile() || !/\.gguf$/i.test(modelPath)) {
+    throw new Error(i18n.t('slender.ggufOnly', { path: modelPath }));
+  }
+
+  const root = slender.inspectRoot(opts.slenderRoot);
+  if (!root.ok) {
+    throw new Error(i18n.t('slender.invalidRoot', {
+      path: String(opts.slenderRoot || ''),
+      missing: root.missing.join(', '),
+    }));
+  }
+
+  const ms = require('./model-settings');
+  const unsupported = slender.unsupportedSettings(resolved, { defaultCache: ms.DEFAULT_CACHE });
+  if (unsupported.length) {
+    throw new Error(i18n.t('slender.unsupported', { keys: unsupported.join(', ') }));
+  }
+
+  const fixedPort = opts.port || sc.port || null;
+  if (fixedPort) await assertPortFree(fixedPort, host);
+  const port = fixedPort || await freePort(9931, host);
+  const ctx = resolved.ctx || overrides.ctx || 8192;
+
+  // Vision: liegt ein Projektor neben dem Modell, wird er explizit übergeben.
+  // Ohne Projektor bleibt `vision` false (UI sperrt Bild-Anhänge) — die
+  // Auto-Discovery der Engine könnte sonst etwas laden, das die UI nicht kennt.
+  let mmproj = null;
+  try {
+    const dir = path.dirname(modelPath);
+    const mm = findVisionProjector(dir);
+    if (mm) mmproj = path.join(dir, mm);
+  } catch { /* ignore */ }
+
+  const apiKey = sc.apiKey || '';
+  const args = slender.buildArgs({
+    modelPath, port, host, ctx,
+    apiKey,
+    loras: resolved.loraAdapters,
+    binDir: root.binDir,
+    mmprojPath: mmproj,
+  });
+
+  logs = [];
+  setState({
+    running: false, starting: true, pid: null, port, host,
+    // SlenderEngine kennt weder CORS- noch Parallel-Flags: Starlette sendet
+    // keine CORS-Header (Browser blockt Cross-Origin), Slots regelt die Engine.
+    corsOrigins: '', parallel: null, apiKey, lan: false,
+    model: modelPath, preset: presetId, startedAt: null,
+    vision: !!mmproj, error: null, loraWarning: null,
+  });
+  logger.debug(`startSlender root=${root.root} python=${root.python} argv=${redactArgs(args).join(' ')}`);
+  pushLog(`Starte: ${path.basename(root.python)} ${redactArgs(args).join(' ')}`, 'info');
+
+  const env = { ...process.env, PYTHONUNBUFFERED: '1' };
+  const launched = launch(root.python, args, {
+    cwd: root.root,
+    env,
+    // Eigene Prozessgruppe, damit ein Stop auch das Engine-Binary mitnimmt.
+    detached: process.platform !== 'win32',
+  });
+  setState({ pid: launched.pid, engine: slender.ENGINE_ID });
+
+  try {
+    await waitForSlenderHealth(port, {
+      timeoutMs: 240000,
+      onTick: (t) => {
+        if (t.elapsedMs % 5000 < 800) {
+          const s = (t.state && (t.state.engineState || t.state.state)) || 'loading';
+          pushLog(`Warte auf SlenderEngine … ${(t.elapsedMs / 1000).toFixed(0)}s (HTTP ${t.status}, ${s})`, 'info');
+        }
+      },
+    });
+  } catch (e) {
+    logger.error(`slender health-check fehlgeschlagen auf ${port}`, e);
+    await stopServer();
+    setState({ error: e.message });
+    throw e;
+  }
+
+  const loraCount = Array.isArray(resolved.loraAdapters) ? resolved.loraAdapters.length : 0;
+  setState({
+    running: true, starting: false, startedAt: Date.now(),
+    preset: presetId, sampling: getPreset(presetId).sampling, loraWarning: null,
+  });
+  logger.info(`slender ready on port ${port}`);
+  pushLog(loraCount
+    ? `SlenderEngine bereit — ${loraCount} LoRA-Adapter gestapelt.`
+    : 'SlenderEngine bereit — Chat ist verfügbar.', 'info');
+  return {
+    port, pid: launched.pid, model: modelPath, preset: presetId,
+    host, apiKey, lan: false, vision: !!mmproj,
+    engine: slender.ENGINE_ID, loraAdapters: resolved.loraAdapters || [],
+  };
 }
 
 async function stopServer() {
@@ -307,15 +540,25 @@ async function stopServer() {
       if (done) return;
       done = true;
       proc = null;
+      procGroup = false;
       setState({ running: false, starting: false, pid: null, vision: false });
       resolve({ stopped: true, how });
+    };
+    // SlenderEngine: Python-Server + Engine-Kind in einer eigenen Prozessgruppe —
+    // sonst bliebe das Engine-Binary nach einem SIGKILL am VRAM hängen.
+    const groupKill = procGroup && process.platform !== 'win32';
+    const signal = (sig) => {
+      if (groupKill) {
+        try { process.kill(-pid, sig); return; } catch { /* Gruppe schon weg */ }
+      }
+      p.kill(sig);
     };
     const timer = setTimeout(() => {
       try {
         if (process.platform === 'win32') {
           spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
         } else {
-          p.kill('SIGKILL');
+          signal('SIGKILL');
         }
       } catch { /* ignore */ }
       finish('kill');
@@ -325,7 +568,7 @@ async function stopServer() {
       if (process.platform === 'win32') {
         spawn('taskkill', ['/pid', String(pid), '/T'], { windowsHide: true });
       } else {
-        p.kill('SIGTERM');
+        signal('SIGTERM');
       }
     } catch {
       clearTimeout(timer);
@@ -334,7 +577,11 @@ async function stopServer() {
   });
 }
 
-module.exports = { startServer, stopServer, getState, on, freePort, assertPortFree, buildArgs, waitForHealth, cleanupOrphans };
+module.exports = {
+  startServer, startSlenderEngine, stopServer, getState, on, freePort, assertPortFree,
+  buildArgs, waitForHealth, waitForSlenderHealth, redactArgs, cleanupOrphans,
+  applyLoraScales, httpPostJson,
+};
 
 /**
  * Beendet llama-server-Prozesse, die zu unserem Backend-Verzeichnis gehören

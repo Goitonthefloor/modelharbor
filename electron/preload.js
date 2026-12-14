@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('api', {
     get: (modelId) => ipcRenderer.invoke('modelSettings:get', modelId),
     set: (modelId, patch) => ipcRenderer.invoke('modelSettings:set', modelId, patch),
     reset: (modelId) => ipcRenderer.invoke('modelSettings:reset', modelId),
+    pickLora: () => ipcRenderer.invoke('modelSettings:pickLora'),
   },
   server: {
     start: (opts) => ipcRenderer.invoke('server:start', opts),
@@ -93,6 +94,8 @@ contextBridge.exposeInMainWorld('api', {
   },
   dialog: {
     pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
+    // SlenderEngine-Ordner (venv + gebautes Binary). Rückgabe: Pfad oder null.
+    pickSlenderRoot: () => ipcRenderer.invoke('dialog:pickSlenderRoot'),
   },
   shell: {
     openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
